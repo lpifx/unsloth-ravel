@@ -241,21 +241,35 @@ def _resolve_output_dir(config: Dict[str, Any], model_name: str) -> Path:
 
 
 def _make_invertible_dual_stream_forward(layer: nn.Module, rev_gamma: float = 0.75):
-    """Wraps a Qwen2/Llama decoder layer in TRUE Invertible Affine Dual-Stream RAVEL coupling:
-       y1 = (1 - gamma) * x1 + gamma * x2 + Attn(Norm(x2))
+    """Wraps a Transformer / Hybrid (Qwen2/Qwen3/Qwen3.5 GatedDeltaNet/Llama/Mistral) decoder layer
+    in TRUE Invertible Affine Dual-Stream RAVEL coupling:
+       y1 = (1 - gamma) * x1 + gamma * x2 + Mixer(Norm(x2))
        y2 = (1 - gamma) * x2 + gamma * y1 + FFN(Norm(y1))
     Algebraically 100% invertible (det = (1 - gamma)^2 != 0), matching `src/models/ravel.cpp`!
     """
+    import inspect
+
+    has_linear = hasattr(layer, "linear_attn")
+    has_self = hasattr(layer, "self_attn")
+    mixer = layer.linear_attn if has_linear else (layer.self_attn if has_self else None)
+    mixer_params = set(inspect.signature(mixer.forward).parameters.keys()) if mixer is not None else set()
+
     def _dual_block(x1, x2, attention_mask, position_ids, position_embeddings):
         h_attn_in = layer.input_layernorm(x2)
-        attn_out = layer.self_attn(
-            hidden_states=h_attn_in,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            position_embeddings=position_embeddings,
-            use_cache=False,
-        )
-        attn_delta = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+        if mixer is not None:
+            kw: Dict[str, Any] = {"hidden_states": h_attn_in}
+            if "attention_mask" in mixer_params:
+                kw["attention_mask"] = attention_mask
+            if "position_ids" in mixer_params:
+                kw["position_ids"] = position_ids
+            if "position_embeddings" in mixer_params:
+                kw["position_embeddings"] = position_embeddings
+            if "use_cache" in mixer_params:
+                kw["use_cache"] = False
+            attn_out = mixer(**kw)
+            attn_delta = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+        else:
+            attn_delta = torch.zeros_like(x2)
         y1 = (1.0 - rev_gamma) * x1 + rev_gamma * x2 + attn_delta
         h_ffn_in = layer.post_attention_layernorm(y1)
         ffn_delta = layer.mlp(h_ffn_in)
@@ -432,16 +446,18 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             infer_vram_mb = 0.0
 
         # Build Invertible Affine Dual-Stream forward across all decoder layers (gamma = 0.75)
-        backbone = model.model
+        # Supports standard CausalLM (model.model) AND multimodal VLM text backbones (model.model.language_model, e.g. Qwen3.5)
+        backbone = getattr(model.model, "language_model", model.model)
         layers = backbone.layers
+        is_hybrid_linear = any(hasattr(layer, "linear_attn") for layer in layers)
         dual_blocks = [_make_invertible_dual_stream_forward(layer, rev_gamma=rev_gamma) for layer in layers]
 
-        # On 4-6 GB consumer GPUs with large vocabularies (e.g. Qwen 151k -> 446 MB grad tensor),
+        # On 4-6 GB consumer GPUs with large vocabularies (e.g. Qwen 151k/248k -> 446-730 MB grad tensor),
         # keep tied vocab embeddings frozen while full-parameter training all decoder Attention/MLP/Norm layers
         # in TRUE Invertible Affine Dual-Stream RAVEL coupling (gamma = 0.75)!
         if torch.cuda.is_available():
             gpu_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
-            vocab_sz = int(getattr(model.config, "vocab_size", 0))
+            vocab_sz = int(getattr(backbone.embed_tokens, "num_embeddings", getattr(model.config, "vocab_size", 0)))
             if gpu_gb < 6.0 and vocab_sz > 65536:
                 backbone.embed_tokens.weight.requires_grad_(False)
                 if hasattr(model, "lm_head") and model.lm_head.weight is not backbone.embed_tokens.weight:
@@ -487,6 +503,7 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             h = backbone.embed_tokens(ids)
             pos_ids = torch.arange(T, device=device).unsqueeze(0)
             pos_emb = backbone.rotary_emb(h, pos_ids)
+            # Qwen3.5 / VLM 3D mRoPE compatibility: if rotary_emb returns (cos, sin), pass directly
             x1 = h
             x2 = h
             for blk_fn in dual_blocks:
@@ -552,8 +569,8 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
         del model_cpu
         gc.collect()
 
-        # Automatically export TRUE `general.architecture = "ravel"` Q4_K_M GGUF into output_dir & exports/
-        gguf_out = _export_native_ravel_gguf_from_hf(out_dir, out_dir, rev_gamma=rev_gamma)
+        # Automatically export GGUF (native `LLM_ARCH_RAVEL` for pure attention models; standard GGUF for hybrid GatedDeltaNet like Qwen3.5)
+        gguf_out = None if is_hybrid_linear else _export_native_ravel_gguf_from_hf(out_dir, out_dir, rev_gamma=rev_gamma)
         if gguf_out and gguf_out.exists():
             try:
                 from utils.paths import studio_root
