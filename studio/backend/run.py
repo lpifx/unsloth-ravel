@@ -1280,6 +1280,11 @@ if _STUDIO_ROOT_RESOLVED != _LEGACY_STUDIO_ROOT or _MASTER_ROOT is not None:
         os.environ["UNSLOTH_STUDIO_HOME"] = str(_STUDIO_ROOT_RESOLVED)
     _MANAGED_ROOT = _MASTER_ROOT or _STUDIO_ROOT_RESOLVED
     _MANAGED_LLAMA_CPP_PATH = _MANAGED_ROOT / "llama.cpp"
+    _ravel_llama_bin = Path("/media/data/RMR-newAI/llama.cpp/build/bin/llama-server")
+    if _ravel_llama_bin.is_file():
+        os.environ.setdefault("LLAMA_SERVER_PATH", str(_ravel_llama_bin))
+        os.environ.setdefault("UNSLOTH_LLAMA_CPP_PATH", str(_ravel_llama_bin.parent))
+        os.environ.setdefault("LLAMA_RMR_DB", "/media/data/RMR-newAI/rmr_store/default_rmr")
     if not os.environ.get("UNSLOTH_LLAMA_CPP_PATH"):
         os.environ["UNSLOTH_LLAMA_CPP_PATH"] = str(_MANAGED_LLAMA_CPP_PATH)
     # CLI or launchers may pre-export this path; mark it managed, leaving other env pins explicit.

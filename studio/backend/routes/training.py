@@ -1055,6 +1055,9 @@ def _gguf_training_preflight(
             "training_gguf_not_downloaded",
             "This GGUF is not on this device. Download it from Chat first, then train on it.",
         )
+    if request.training_type == "RAVEL-Blackboard":
+        # RAVEL-Blackboard natively supports training from both HF checkpoints and local RAVEL bases/GGUFs.
+        return gguf_file
     reason = gguf_training_block_reason(gguf_file)
     if reason is not None:
         raise _training_start_error(400, "training_gguf_unsupported", reason)

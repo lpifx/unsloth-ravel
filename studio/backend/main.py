@@ -440,6 +440,11 @@ if _STUDIO_ROOT_RESOLVED != _LEGACY_STUDIO_ROOT or _MASTER_ROOT is not None:
     # Mark master root, not studio/, or the bundled path looks like an override.
     _MANAGED_ROOT = _MASTER_ROOT or _STUDIO_ROOT_RESOLVED
     _MANAGED_LLAMA_CPP_PATH = _MANAGED_ROOT / "llama.cpp"
+    _RAVEL_LLAMA_BIN = Path("/media/data/RMR-newAI/llama.cpp/build/bin/llama-server")
+    if _RAVEL_LLAMA_BIN.is_file():
+        os.environ.setdefault("LLAMA_SERVER_PATH", str(_RAVEL_LLAMA_BIN))
+        os.environ.setdefault("UNSLOTH_LLAMA_CPP_PATH", str(_RAVEL_LLAMA_BIN.parent))
+        os.environ.setdefault("LLAMA_RMR_DB", "/media/data/RMR-newAI/rmr_store/default_rmr")
     if not os.environ.get("UNSLOTH_LLAMA_CPP_PATH"):
         os.environ["UNSLOTH_LLAMA_CPP_PATH"] = str(_MANAGED_LLAMA_CPP_PATH)
     # Launchers may pre-export this path; classify by value to keep it editable.

@@ -4522,6 +4522,12 @@ def run_training_process(*, event_queue: Any, stop_queue: Any, config: dict) -> 
         "true" if sys.platform in ("win32", "darwin") else "false"
     )
     os.environ["PYTHONWARNINGS"] = "ignore"  # before imports
+
+    # Native RAVEL-Blackboard / Dual-Stream Reversible Train≈Infer dispatch inside Studio worker
+    if config.get("training_type") == "RAVEL-Blackboard":
+        from core.training.ravel_trainer import run_ravel_studio_training
+        run_ravel_studio_training(event_queue=event_queue, stop_queue=stop_queue, config=config)
+        return
     # The NF4 dequant cache (unsloth/kernels/dequant_cache.py) fills the GPU's free memory, which Studio reads
     # to keep or load a chat model during training: off in the worker unless the user's environment sets it.
     os.environ.setdefault("UNSLOTH_NF4_DEQUANT_CACHE", "0")

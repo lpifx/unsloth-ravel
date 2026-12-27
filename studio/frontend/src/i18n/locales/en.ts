@@ -5312,6 +5312,11 @@ export const en = {
       vramApprox: "~{est}GB VRAM",
     },
     methods: {
+      ravel: {
+        label: "RAVEL Reversible (Train≈Infer)",
+        hint: "Dual-stream reversible zero-grad parity training (4GB VRAM fits full-param / scratch) + native LLM_ARCH_RAVEL GGUF export.",
+        note: "RAVEL",
+      },
       qlora: {
         label: "QLoRA",
         hint: "4-bit quantization. Lowest VRAM, fastest to start.",

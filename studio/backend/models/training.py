@@ -408,7 +408,7 @@ class TrainingStartRequest(BaseModel):
         pattern = TRAINING_REQUEST_ID_PATTERN,
         description = "Opaque client-generated identifier used to reconcile an ambiguous start response",
     )
-    training_type: Literal["LoRA/QLoRA", "Full Finetuning", "Continued Pretraining"] = Field(
+    training_type: Literal["LoRA/QLoRA", "Full Finetuning", "Continued Pretraining", "RAVEL-Blackboard"] = Field(
         ...,
         description = "Training type: 'LoRA/QLoRA', 'Full Finetuning', or 'Continued Pretraining'. 'GRPO', "
         "'DPO', 'ORPO' and 'KTO' are also accepted: each is LoRA/QLoRA with that rl_method",
@@ -1392,7 +1392,7 @@ class ParallelPlanRequest(BaseModel):
     model_format: Optional[ModelFormat] = None
     model_local_path: Optional[str] = None
     gguf_variant: Optional[str] = Field(None, max_length = 512)
-    training_type: Literal["LoRA/QLoRA", "Full Finetuning", "Continued Pretraining"] = "LoRA/QLoRA"
+    training_type: Literal["LoRA/QLoRA", "Full Finetuning", "Continued Pretraining", "RAVEL-Blackboard"] = "LoRA/QLoRA"
     load_in_4bit: bool = TrainingStartRequest.model_fields["load_in_4bit"].default
     batch_size: int = Field(TrainingStartRequest.model_fields["batch_size"].default, ge = 1)
     max_seq_length: int = Field(TrainingStartRequest.model_fields["max_seq_length"].default, ge = 1)

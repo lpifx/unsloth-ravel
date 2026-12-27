@@ -5194,6 +5194,11 @@ export const zhCN = {
       vramTightBadge: "显存吃紧",
     },
     methods: {
+      ravel: {
+        label: "RAVEL 可逆架构 (Train≈Infer)",
+        hint: "原生双流可逆零梯度显存对齐训练（4GB 显卡跑全参/从0预训练），自动导出原生 LLM_ARCH_RAVEL GGUF 供魔改 llama.cpp 推理。",
+        note: "RAVEL",
+      },
       qlora: {
         label: "QLoRA",
         hint: "4 位量化。VRAM 占用最低，启动最快。",

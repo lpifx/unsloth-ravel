@@ -5,6 +5,7 @@ import type { TranslationKey } from "@/i18n";
 import type { TrainingMethod } from "@/types/training";
 
 export const TRAINING_METHOD_ORDER: readonly TrainingMethod[] = [
+  "ravel",
   "qlora",
   "lora",
   "full",
@@ -22,6 +23,12 @@ interface TrainingMethodMeta {
 
 export const TRAINING_METHOD_META: Record<TrainingMethod, TrainingMethodMeta> =
   {
+    ravel: {
+      labelKey: "studio.methods.ravel.label",
+      hintKey: "studio.methods.ravel.hint",
+      noteKey: "studio.methods.ravel.note",
+      dotClass: "bg-cyan-500/80",
+    },
     qlora: {
       labelKey: "studio.methods.qlora.label",
       hintKey: "studio.methods.qlora.hint",

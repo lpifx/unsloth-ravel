@@ -7,6 +7,7 @@ export type TrainingMethod =
   | "lora"
   | "full"
   | "cpt"
+  | "ravel"
   | "grpo"
   | "preference";
 
@@ -16,6 +17,7 @@ export function isTrainingMethod(value: unknown): value is TrainingMethod {
     value === "lora" ||
     value === "full" ||
     value === "cpt" ||
+    value === "ravel" ||
     value === "grpo" ||
     value === "preference"
   );

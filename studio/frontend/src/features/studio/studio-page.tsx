@@ -29,7 +29,6 @@ import {
   type ReactElement,
   useEffect,
   useRef,
-  useState,
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { HistoricalTrainingView } from "./historical-training-view";
@@ -59,7 +58,6 @@ export function StudioPage(): ReactElement {
   const t = useT();
   const setImagesPageMode = useImageWorkflowStore((s) => s.setPageMode);
   const [paramMode, setParamMode] = useParamMode();
-  const [showRavelMode, setShowRavelMode] = useState(false);
   useTrainingRuntimeLifecycle();
   useTrainingCacheReconciliation();
   const runtimeMessage = useTrainingRuntimeStore((state) => state.message);
@@ -214,14 +212,6 @@ export function StudioPage(): ReactElement {
                   showTrainingView={showTrainingView}
                 />
                 <div className="ml-auto flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={showRavelMode ? "default" : "outline"}
-                    onClick={() => setShowRavelMode((v) => !v)}
-                  >
-                    {showRavelMode ? "← 返回标准 QLoRA 训练" : "RAVEL 从0训练 & 双流推理"}
-                  </Button>
                   <TrainingApiButton />
                   <MediaPageLink
                     to="/images"
@@ -247,16 +237,6 @@ export function StudioPage(): ReactElement {
           </header>
 
           <div className="flex w-full flex-col gap-6">
-            {showRavelMode ? (
-              <div className="w-full overflow-hidden rounded-2xl border border-border/60 bg-background">
-                <iframe
-                  title="RAVEL-Blackboard Train & Dual-Stream Inference"
-                  src="/ravel"
-                  className="h-[calc(100vh-190px)] min-h-[680px] w-full border-0"
-                />
-              </div>
-            ) : (
-            <>
             <GuidedTour {...tour.tourProps} celebrate={isConfigTour} />
 
             {showTrainingHydrating ? (
@@ -311,8 +291,6 @@ export function StudioPage(): ReactElement {
                   )}
                 </TabsContent>
               </>
-            )}
-            </>
             )}
           </div>
 

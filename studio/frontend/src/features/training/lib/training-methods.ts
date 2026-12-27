@@ -15,6 +15,7 @@ const BACKEND_TRAINING_TYPE: Record<TrainingMethod, string> = {
   lora: "LoRA/QLoRA",
   full: "Full Finetuning",
   cpt: "Continued Pretraining",
+  ravel: "RAVEL-Blackboard",
   grpo: "GRPO",
   // The request's rl_method names the DPO / ORPO / KTO objective.
   preference: "LoRA/QLoRA",
@@ -25,6 +26,7 @@ const TRAINING_METHOD_LABELS: Record<TrainingMethod, string> = {
   lora: "LoRA",
   full: "Full",
   cpt: "CPT",
+  ravel: "RAVEL",
   grpo: "GRPO",
   preference: "Preference",
 };
@@ -87,6 +89,9 @@ export function parseBackendTrainingMethod(
     trainingType === "KTO"
   ) {
     return "preference";
+  }
+  if (trainingType === "RAVEL-Blackboard") {
+    return "ravel";
   }
   if (trainingType === "Continued Pretraining") {
     return "cpt";

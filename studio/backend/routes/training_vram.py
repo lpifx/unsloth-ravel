@@ -173,8 +173,13 @@ def can_keep_chat_during_training(
         if get_device() not in (DeviceType.CUDA, DeviceType.XPU):
             return False, {"mode": "non_accelerator", "reason": "non_accelerator"}
 
-        # Full finetuning runs in 16-bit, so ignore the 4-bit request or we under-count.
-        effective_4bit = False if training_type == "Full Finetuning" else load_in_4bit
+        # RAVEL-Blackboard uses Zero-Grad In-Backward Reversible Parity (Train VRAM ≈ Infer VRAM),
+        # so treat its VRAM footprint like 4-bit/parity rather than naive 16-bit AdamW OOM.
+        effective_4bit = (
+            True
+            if training_type == "RAVEL-Blackboard"
+            else (False if training_type == "Full Finetuning" else load_in_4bit)
+        )
 
         est_kwargs = dict(
             hf_token = normalize_token(hf_token),
