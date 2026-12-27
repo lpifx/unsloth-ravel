@@ -1614,13 +1614,22 @@ class SecurityHeadersMiddleware:
                 nonce = headers.get(_CSP_SCRIPT_NONCE_HEADER)
                 if nonce is not None:
                     del headers[_CSP_SCRIPT_NONCE_HEADER]
-                headers.setdefault(
-                    "Content-Security-Policy",
-                    _build_csp(nonce, docs = path in _DOCS_PATHS),
-                )
-                # In Colab, DENY would block serve_kernel_port_as_iframe despite CSP.
-                if not _IS_COLAB and path not in _FRAME_SHELL_PATHS:
-                    headers.setdefault("X-Frame-Options", "DENY")
+                if path == "/ravel" or path.startswith("/ravel/"):
+                    headers["Content-Security-Policy"] = (
+                        "default-src 'self'; img-src 'self' data: blob: https:; "
+                        "connect-src 'self'; style-src 'self' 'unsafe-inline'; "
+                        "script-src 'self' 'unsafe-inline'; frame-ancestors 'self'; "
+                        "form-action 'self'; base-uri 'self'"
+                    )
+                    headers["X-Frame-Options"] = "SAMEORIGIN"
+                else:
+                    headers.setdefault(
+                        "Content-Security-Policy",
+                        _build_csp(nonce, docs = path in _DOCS_PATHS),
+                    )
+                    # In Colab, DENY would block serve_kernel_port_as_iframe despite CSP.
+                    if not _IS_COLAB and path not in _FRAME_SHELL_PATHS:
+                        headers.setdefault("X-Frame-Options", "DENY")
                 headers.setdefault("X-Content-Type-Options", "nosniff")
                 headers.setdefault("Referrer-Policy", "no-referrer")
                 headers.setdefault(
