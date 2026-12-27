@@ -57,14 +57,25 @@ def _get_rmr():
 
 
 class RavelTrainRequest(BaseModel):
-    preset: str = Field(default="1b_effective", description="35m | 1b_effective | 1b_physical")
-    seq_len: int = Field(default=256, ge=64, le=2048)
-    pretrain_steps: int = Field(default=6, ge=1, le=500)
-    midtrain_steps: int = Field(default=4, ge=1, le=500)
-    sft_steps: int = Field(default=4, ge=1, le=500)
-    grpo_steps: int = Field(default=4, ge=1, le=200)
-    optimizer_mode: str = Field(default="fused_lomo_sgd", description="fused_lomo_sgd | lomo_cpu_adamw")
+    preset: str = Field(default="35m", description="35m | 1b_effective | 1b_physical")
+    seq_len: int = Field(default=128, ge=32, le=2048)
+    pretrain_steps: int = Field(default=20, ge=1, le=500)
+    midtrain_steps: int = Field(default=10, ge=0, le=500)
+    sft_steps: int = Field(default=10, ge=0, le=500)
+    grpo_steps: int = Field(default=4, ge=0, le=200)
+    lr_pretrain: float = Field(default=1e-3, gt=0.0, le=1.0)
+    optimizer_mode: str = Field(default="lomo_cpu_adamw", description="fused_lomo_sgd | lomo_cpu_adamw")
+    corpus_text: str = ""
+    corpus_path: str = ""
+    resume_checkpoint: str = ""
     export_gguf: bool = True
+
+
+class RavelTestGenRequest(BaseModel):
+    checkpoint_path: str
+    prompt: str = "def "
+    max_new_tokens: int = Field(default=64, ge=1, le=256)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
 
 
 class RmrRetrieveRequest(BaseModel):
@@ -367,7 +378,11 @@ async def ravel_train_start(req: RavelTrainRequest) -> Dict[str, Any]:
                 midtrain_steps=req.midtrain_steps,
                 sft_steps=req.sft_steps,
                 grpo_steps=req.grpo_steps,
+                lr_pretrain=req.lr_pretrain,
                 optimizer_mode=req.optimizer_mode,
+                corpus_text=req.corpus_text,
+                corpus_path=req.corpus_path,
+                resume_checkpoint=req.resume_checkpoint,
                 export_gguf=req.export_gguf,
             )
 
@@ -384,6 +399,41 @@ async def ravel_train_start(req: RavelTrainRequest) -> Dict[str, Any]:
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"ok": True, "job_id": job_id, "status": "running"}
+
+
+@router.post("/train/test_gen")
+async def ravel_train_test_gen(req: RavelTestGenRequest) -> Dict[str, Any]:
+    """Immediately generate text from a freshly trained RAVEL-Blackboard `.pt` checkpoint."""
+    import gc
+    import torch
+    from unsloth.ravel.model import RavelBlackboardConfig, RavelBlackboardForCausalLM
+    from unsloth.ravel.pipeline import _ByteCorpusTokenizer
+
+    p = Path(req.checkpoint_path)
+    if not p.exists():
+        return {"ok": False, "error": f"checkpoint not found: {p}"}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+    model = None
+    try:
+        ckpt = torch.load(str(p), map_location="cpu", weights_only=False)
+        cfg = RavelBlackboardConfig(**ckpt["config"])
+        model = RavelBlackboardForCausalLM(cfg).to(device=device, dtype=dtype)
+        model.load_state_dict(ckpt["state_dict"], strict=True)
+        tok = _ByteCorpusTokenizer()
+        in_ids = [1] + tok.encode(req.prompt)
+        x = torch.tensor([in_ids], dtype=torch.long, device=device)
+        out_ids = model.generate_simple(x, max_new_tokens=req.max_new_tokens, temperature=req.temperature)[0].tolist()
+        gen_text = tok.decode(out_ids[len(in_ids):])
+        return {"ok": True, "prompt": req.prompt, "generated": gen_text, "checkpoint": str(p)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if model is not None:
+            del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 @router.get("/train/status")
@@ -809,21 +859,63 @@ _DASHBOARD_HTML = r"""<!doctype html>
       </div>
 
       <div class="card">
-        <h3>🚀 4GB Train≈Infer 四阶段训练</h3>
-        <p class="desc">Zero-Grad 可逆耦合 + Chunked CE，单张 4GB 卡运行 Pretrain→Midtrain→SFT→GRPO。</p>
-        <span class="field-label">预设规模</span>
-        <select id="preset" class="select">
-          <option value="1b_effective">1B Effective Looped RAVEL (~260M 物理 × 4 轮)</option>
-          <option value="1b_physical">1B Physical RAVEL (1.033B 物理, 1.101× VRAM)</option>
-          <option value="35m">35M 快速验证</option>
-        </select>
-        <span class="field-label">优化器</span>
-        <select id="optMode" class="select">
-          <option value="fused_lomo_sgd">Fused LOMO-SGD（训练显存 ≈ 推理显存）</option>
-          <option value="lomo_cpu_adamw">CPU-Offload Hooked AdamW（0 GPU 优化器显存）</option>
-        </select>
-        <div class="btn-row"><button class="btn blue" onclick="startTrain()">启动四阶段训练</button></div>
+        <h3>🚀 从 0 训练 RAVEL-Blackboard（真实语料）</h3>
+        <p class="desc">直接用本机 4GB 显卡从零训练你的原生 RAVEL 架构（循环黑板 + EMA Slot + 可逆残差 + RMR 桥接 + 导出 GGUF）。</p>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+          <div>
+            <span class="field-label">预设规模</span>
+            <select id="preset" class="select">
+              <option value="35m" selected>35M（推荐：字节词表，4GB 显卡几秒就能看到 Loss 降）</option>
+              <option value="1b_effective">1B Effective (~260M 物理 × 4 轮)</option>
+              <option value="1b_physical">1B Physical (1.03B 物理, 1.10× VRAM)</option>
+            </select>
+          </div>
+          <div>
+            <span class="field-label">优化器</span>
+            <select id="optMode" class="select">
+              <option value="lomo_cpu_adamw" selected>CPU-Offload AdamW（收敛快，0 GPU 优化器显存）</option>
+              <option value="fused_lomo_sgd">Fused LOMO-SGD（最省显存）</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; margin-top:8px;">
+          <div>
+            <span class="field-label">预训练步数</span>
+            <input id="preSteps" class="input" type="number" min="1" max="500" value="30" />
+          </div>
+          <div>
+            <span class="field-label">序列长度</span>
+            <input id="trainSeqLen" class="input" type="number" min="32" max="1024" value="128" />
+          </div>
+          <div>
+            <span class="field-label">学习率</span>
+            <input id="trainLr" class="input" type="number" step="0.0005" value="0.002" />
+          </div>
+        </div>
+        <span class="field-label">真实训练语料文件路径（可选，填文件或文件夹路径）</span>
+        <input id="corpusPath" class="input" placeholder="例如：/media/data/RMR-newAI/paper/main.typ" />
+        <span class="field-label">或直接粘贴训练文本（中文/英文/代码都行，UTF-8 字节级直训）</span>
+        <textarea id="corpusText" class="textarea" rows="3" placeholder="在这里粘贴你要从 0 训练的文本或代码...">def quicksort(arr):
+    if len(arr) <= 1:
+        return arr
+    pivot = arr[len(arr) // 2]
+    left = [x for x in arr if x < pivot]
+    mid = [x for x in arr if x == pivot]
+    right = [x for x in arr if x > pivot]
+    return quicksort(left) + mid + quicksort(right)</textarea>
+        <div class="btn-row">
+          <button class="btn blue" onclick="startTrain()">▶ 开始从 0 训练并导出 GGUF</button>
+        </div>
         <pre id="trainOut" class="out">尚未启动</pre>
+        <div style="margin-top:10px; border-top:1px solid #263142; padding-top:10px;">
+          <span class="field-label">立即试跑刚训好的模型（Checkpoint 路径会自动填入）</span>
+          <input id="testCkpt" class="input" placeholder="训练完成后自动填入 .pt 路径" />
+          <div style="display:flex; gap:8px; margin-top:6px;">
+            <input id="testPrompt" class="input" value="def quick" placeholder="输入续写前缀..." />
+            <button class="btn" onclick="testTrainedModel()">试生成</button>
+          </div>
+          <pre id="testGenOut" class="out">等待训练完成...</pre>
+        </div>
       </div>
 
       <div class="card">
@@ -1129,21 +1221,50 @@ async function refreshStatus() {
 }
 
 async function startTrain() {
+  const preSteps = parseInt(document.getElementById('preSteps').value, 10) || 30;
   const body = {
     preset: document.getElementById('preset').value,
     optimizer_mode: document.getElementById('optMode').value,
-    pretrain_steps: 4, midtrain_steps: 3, sft_steps: 3, grpo_steps: 2
+    seq_len: parseInt(document.getElementById('trainSeqLen').value, 10) || 128,
+    pretrain_steps: preSteps,
+    midtrain_steps: 4,
+    sft_steps: 4,
+    grpo_steps: 2,
+    lr_pretrain: parseFloat(document.getElementById('trainLr').value) || 0.002,
+    corpus_path: document.getElementById('corpusPath').value.trim(),
+    corpus_text: document.getElementById('corpusText').value,
+    export_gguf: true
   };
+  document.getElementById('trainOut').textContent = '正在启动从 0 训练...';
   const r = await fetch('/api/ravel/train/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const d = await r.json();
   document.getElementById('trainOut').textContent = JSON.stringify(d, null, 2);
   if (d.job_id) {
     const iv = setInterval(async () => {
       const s = await (await fetch('/api/ravel/train/status?job_id=' + d.job_id)).json();
-      document.getElementById('trainOut').textContent = JSON.stringify(s.job, null, 2);
-      if (s.job && s.job.status !== 'running') clearInterval(iv);
-    }, 1500);
+      const j = s.job || {};
+      const latest = j.latest ? `\n[实时] ${j.latest.stage} step ${j.latest.step}/${j.latest.total_steps} | loss=${j.latest.loss} | VRAM=${j.latest.vram && j.latest.vram.peak_allocated_mb} MB` : '';
+      document.getElementById('trainOut').textContent = `状态: ${j.status}${latest}\n\n` + JSON.stringify(j.report || j.error || j.latest || j, null, 2);
+      if (j.status && j.status !== 'running') {
+        clearInterval(iv);
+        if (j.report && j.report.artifacts && j.report.artifacts.checkpoint) {
+          document.getElementById('testCkpt').value = j.report.artifacts.checkpoint;
+        }
+      }
+    }, 1200);
   }
+}
+
+async function testTrainedModel() {
+  const ckpt = document.getElementById('testCkpt').value.trim();
+  const prompt = document.getElementById('testPrompt').value;
+  document.getElementById('testGenOut').textContent = '正在加载 Checkpoint 并生成...';
+  const r = await fetch('/api/ravel/train/test_gen', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ checkpoint_path: ckpt, prompt: prompt, max_new_tokens: 96, temperature: 0.6 })
+  });
+  const d = await r.json();
+  document.getElementById('testGenOut').textContent = d.ok ? (d.prompt + d.generated) : ('失败：' + d.error);
 }
 
 async function queryRmr() {

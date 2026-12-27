@@ -21,7 +21,17 @@ import torch.nn as nn
 
 
 class InBackwardParityState:
-    """Shared lightweight controller passed into ZeroGradReversibleBlock during parity training."""
+    """Shared lightweight controller passed into ZeroGradReversibleBlock during parity training.
+
+    Exact Shared-Weight Guarantee (v1.1 fix):
+    - For unshared parameters (loop_steps == 1, single backward visit), updates `param.data`
+      immediately on GPU and frees the gradient (0 extra GPU VRAM, 0 Host RAM).
+    - For weight-tied looped parameters (loop_steps == R > 1), accumulates each loop's exact
+      gradient into a Host-CPU buffer without mutating GPU `param.data` during rounds r=R..2,
+      guaranteeing exact unmodified weights for reversible reconstruction x_2 = y_2 - alpha*G_theta(y_1)
+      and bit-exact equivalence to standard BPTT. Only on the final visit (r=1) is the exact
+      summed gradient applied to `param.data` and the CPU accumulator freed.
+    """
 
     def __init__(
         self,
@@ -29,36 +39,60 @@ class InBackwardParityState:
         weight_decay: float = 0.01,
         max_grad_norm: float = 1.0,
         mode: str = "fused_lomo_sgd",  # "fused_lomo_sgd" | "cpu_adamw"
+        exact_shared_weights: bool = True,
+        accum_dtype: torch.dtype = torch.float32,
     ):
         self.lr = float(lr)
         self.weight_decay = float(weight_decay)
         self.max_grad_norm = float(max_grad_norm)
         self.mode = mode
+        self.exact_shared_weights = bool(exact_shared_weights)
+        self.accum_dtype = accum_dtype
         self.step = 1
         self.enabled = False
         self._cpu_m: Dict[int, torch.Tensor] = {}
         self._cpu_v: Dict[int, torch.Tensor] = {}
+        self._pending_uses: Dict[int, int] = {}
+        self._total_uses: Dict[int, int] = {}
+        self._cpu_grad_accum: Dict[int, torch.Tensor] = {}
+
+    def begin_step(self) -> None:
+        self._pending_uses.clear()
+        self._total_uses.clear()
+        self._cpu_grad_accum.clear()
+
+    def register_forward_use(self, param: torch.Tensor) -> None:
+        if not self.enabled or not param.requires_grad:
+            return
+        pid = id(param)
+        self._pending_uses[pid] = self._pending_uses.get(pid, 0) + 1
+        self._total_uses[pid] = self._total_uses.get(pid, 0) + 1
+
+    def finalize_step(self) -> None:
+        self._pending_uses.clear()
+        self._total_uses.clear()
+        self._cpu_grad_accum.clear()
 
     @torch.no_grad()
-    def apply_param_grad(self, param: torch.Tensor, grad: Optional[torch.Tensor]) -> None:
-        if grad is None or not self.enabled:
-            return
-        gnorm = grad.float().norm(2)
+    def _apply_final_grad(self, param: torch.Tensor, grad_f32_or_gpu: torch.Tensor) -> None:
+        gnorm = grad_f32_or_gpu.float().norm(2)
         if not torch.isfinite(gnorm):
             return
-        if gnorm > self.max_grad_norm:
-            grad = grad * (self.max_grad_norm / (gnorm + 1e-6)).to(grad.dtype)
+        if self.max_grad_norm > 0.0 and gnorm > self.max_grad_norm:
+            scale = float(self.max_grad_norm / (gnorm + 1e-6))
+            grad_f32_or_gpu = grad_f32_or_gpu * scale
 
         if self.mode == "fused_lomo_sgd":
             if self.weight_decay > 0.0 and param.ndim >= 2:
                 param.data.mul_(1.0 - self.lr * self.weight_decay)
-            param.data.add_(grad, alpha=-self.lr)
+            upd = grad_f32_or_gpu.to(device=param.device, dtype=param.dtype)
+            param.data.add_(upd, alpha=-self.lr)
         else:
             pid = id(param)
             if pid not in self._cpu_m:
                 self._cpu_m[pid] = torch.zeros(param.shape, dtype=torch.bfloat16, device="cpu")
                 self._cpu_v[pid] = torch.zeros(param.shape, dtype=torch.bfloat16, device="cpu")
-            g_cpu = grad.detach().float().cpu()
+            g_cpu = grad_f32_or_gpu.detach().float().cpu()
             m = self._cpu_m[pid].float().mul_(0.9).add_(g_cpu, alpha=0.1)
             v = self._cpu_v[pid].float().mul_(0.999).addcmul_(g_cpu, g_cpu, value=0.001)
             self._cpu_m[pid].copy_(m.to(torch.bfloat16))
@@ -70,6 +104,31 @@ class InBackwardParityState:
             if self.weight_decay > 0.0 and param.ndim >= 2:
                 param.data.mul_(1.0 - self.lr * self.weight_decay)
             param.data.add_(upd.to(device=param.device, dtype=param.dtype))
+
+    @torch.no_grad()
+    def apply_param_grad(self, param: torch.Tensor, grad: Optional[torch.Tensor]) -> None:
+        if grad is None or not self.enabled:
+            return
+        pid = id(param)
+        total_u = self._total_uses.get(pid, 1)
+        if self.exact_shared_weights and total_u > 1:
+            rem = self._pending_uses.get(pid, 1) - 1
+            self._pending_uses[pid] = rem
+            g_cpu = grad.detach().to(device="cpu", dtype=self.accum_dtype)
+            if pid in self._cpu_grad_accum:
+                self._cpu_grad_accum[pid].add_(g_cpu)
+            else:
+                self._cpu_grad_accum[pid] = g_cpu
+            if rem > 0:
+                # Defer GPU weight update until final visit (r=1) so reversible reconstruction
+                # and all loop Jacobians use the exact unmodified forward weights!
+                return
+            full_grad = self._cpu_grad_accum.pop(pid)
+            self._apply_final_grad(param, full_grad)
+            return
+
+        # Unshared parameter (single visit) or explicit stale-update ablation
+        self._apply_final_grad(param, grad)
 
 
 class _ReversibleCouplingFn(torch.autograd.Function):
@@ -94,6 +153,12 @@ class _ReversibleCouplingFn(torch.autograd.Function):
         ctx.ledger_index = ledger_index
         ctx.parity_state = parity_state
         ctx.n_params = len(params)
+
+        if parity_state is not None and parity_state.enabled:
+            for p in f_module.parameters():
+                parity_state.register_forward_use(p)
+            for p in g_module.parameters():
+                parity_state.register_forward_use(p)
 
         with torch.no_grad():
             f_out = f_module(x2, cos, sin, ledger_index=ledger_index)

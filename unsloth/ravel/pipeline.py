@@ -46,11 +46,71 @@ class FourStageRunConfig:
     lr_grpo: float = 5e-5
     optimizer_mode: str = "fused_lomo_sgd"  # "fused_lomo_sgd" | "lomo_cpu_adamw"
     export_gguf: bool = True
+    corpus_text: str = ""          # Optional raw UTF-8 text pasted directly in Unsloth Studio
+    corpus_path: str = ""          # Optional file or directory path of real text/code corpus
+    resume_checkpoint: str = ""    # Optional .pt checkpoint to continue training from
 
 
-def _build_corpus_tokens(vocab_size: int, seq_len: int, stage: str, step: int) -> torch.Tensor:
-    """Deterministic structured token sequences representing each curriculum mix
-    (40% Code / 25% STEM / 20% Natural Human / 15% Core Facts) when offline."""
+class _ByteCorpusTokenizer:
+    """Zero-dependency UTF-8 byte-level tokenizer (IDs 0=unk, 1=bos, 2=eos, 3..258=bytes 0..255).
+    Matches `gguf_export.py` byte-fallback vocab so any Chinese/English/code text trains & decodes cleanly.
+    """
+    vocab_offset: int = 3
+
+    def encode(self, text: str) -> List[int]:
+        return [b + self.vocab_offset for b in text.encode("utf-8", errors="ignore")]
+
+    def decode(self, ids: List[int]) -> str:
+        raw = bytes(i - self.vocab_offset for i in ids if self.vocab_offset <= i < self.vocab_offset + 256)
+        return raw.decode("utf-8", errors="replace")
+
+
+def _load_real_corpus_ids(run_cfg: FourStageRunConfig) -> Tuple[Optional[List[int]], str]:
+    tok = _ByteCorpusTokenizer()
+    chunks: List[str] = []
+    source_desc = "synthetic_motifs"
+    if run_cfg.corpus_text and run_cfg.corpus_text.strip():
+        chunks.append(run_cfg.corpus_text.strip())
+        source_desc = f"pasted_text({len(run_cfg.corpus_text)} chars)"
+    if run_cfg.corpus_path and run_cfg.corpus_path.strip():
+        p = Path(run_cfg.corpus_path.strip()).expanduser()
+        if p.is_file():
+            chunks.append(p.read_text(encoding="utf-8", errors="ignore"))
+            source_desc = f"file:{p.name}"
+        elif p.is_dir():
+            exts = {".txt", ".md", ".py", ".c", ".cpp", ".h", ".rs", ".js", ".ts", ".json", ".jsonl"}
+            files = [f for f in sorted(p.rglob("*")) if f.is_file() and f.suffix.lower() in exts][:80]
+            for f in files:
+                try:
+                    chunks.append(f.read_text(encoding="utf-8", errors="ignore")[:20000])
+                except Exception:
+                    pass
+            source_desc = f"dir:{p.name}({len(files)} files)"
+    if not chunks:
+        return None, source_desc
+    full_text = "\n\n".join(chunks)
+    ids = [1] + tok.encode(full_text) + [2]
+    return ids, source_desc
+
+
+def _build_corpus_tokens(
+    vocab_size: int,
+    seq_len: int,
+    stage: str,
+    step: int,
+    real_ids: Optional[List[int]] = None,
+) -> torch.Tensor:
+    """Samples real UTF-8 byte tokens when user provides `corpus_text`/`corpus_path`,
+    otherwise falls back to deterministic structured motifs."""
+    if real_ids and len(real_ids) >= 8:
+        n = len(real_ids)
+        if n < seq_len + 1:
+            buf = (real_ids * ((seq_len + 1 + n - 1) // n))[: seq_len + 1]
+        else:
+            start = (step * max(1, seq_len // 2) + (hash(stage) % max(1, n - seq_len))) % (n - seq_len)
+            buf = real_ids[start : start + seq_len]
+        return torch.tensor([buf[:seq_len]], dtype=torch.long)
+
     g = torch.Generator().manual_seed(1000 + hash(stage) % 997 + step * 31)
     # Create learnable repeating algorithmic & syntactic motifs so loss demonstrably drops
     base_pattern = torch.randint(16, min(2048, vocab_size - 1), (1, 32), generator=g)
@@ -85,7 +145,14 @@ def run_four_stage_ravel_pipeline(
         torch.cuda.reset_peak_memory_stats()
 
     t0 = time.time()
+    real_ids, corpus_source = _load_real_corpus_ids(run_cfg)
+    if real_ids is not None and run_cfg.preset == "35m":
+        # Compact byte-level vocab for fast real-text convergence from scratch on 4GB GPU!
+        mcfg.vocab_size = 512
     model = RavelBlackboardForCausalLM(mcfg).to(device=device, dtype=dtype)
+    if run_cfg.resume_checkpoint and Path(run_cfg.resume_checkpoint).exists():
+        ckpt = torch.load(run_cfg.resume_checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["state_dict"], strict=False)
     pcounts = model.parameter_counts()
 
     # Connect librmr for live RMR-0.4 retrieval & L0 commits
@@ -155,7 +222,7 @@ def run_four_stage_ravel_pipeline(
         opt.set_lr(lr)
         losses: List[float] = []
         for s in range(n_steps):
-            x = _build_corpus_tokens(mcfg.vocab_size, run_cfg.seq_len, stage_name, s).to(device)
+            x = _build_corpus_tokens(mcfg.vocab_size, run_cfg.seq_len, stage_name, s, real_ids=real_ids).to(device)
             rmr_v = None
             if use_rmr and rmr_client is not None:
                 ret = rmr_client.retrieve_text(f"{stage_name} coding step {s}", "ravel:sft", top_k=2)
@@ -204,7 +271,7 @@ def run_four_stage_ravel_pipeline(
         rewards = torch.tensor([v_good.reward, v_bad.reward], dtype=torch.float32)
         adv = (rewards - rewards.mean()) / (rewards.std() + 1e-6)
 
-        x_good = _build_corpus_tokens(mcfg.vocab_size, min(128, run_cfg.seq_len), "grpo_good", s).to(device)
+        x_good = _build_corpus_tokens(mcfg.vocab_size, min(128, run_cfg.seq_len), "grpo_good", s, real_ids=real_ids).to(device)
         out_g = model(x_good, labels=x_good, chunk_size=64)
         # Policy gradient weighted by positive advantage (minimizing -adv * log_prob = adv * CE)
         pg_loss = adv[0].clamp(min=0.1).to(device) * out_g["loss"]
@@ -255,6 +322,8 @@ def run_four_stage_ravel_pipeline(
 
     report = {
         "preset": run_cfg.preset,
+        "corpus_source": corpus_source,
+        "corpus_tokens": len(real_ids) if real_ids else 0,
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "dtype": str(dtype),
         "optimizer_mode": run_cfg.optimizer_mode,
