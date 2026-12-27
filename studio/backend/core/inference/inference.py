@@ -922,6 +922,8 @@ def _stoppable_prompt(model, events):
 
 def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict) -> None:
     """Attach RAVEL O(S + W + C_max) KVM r_opt Sublinear KV Cache to standard Transformer generate()."""
+    import os
+
     if os.environ.get("UNSLOTH_RAVEL_SUBLINEAR_KV", "1") == "0":
         return
     if "past_key_values" in kwargs and kwargs["past_key_values"] is not None:
