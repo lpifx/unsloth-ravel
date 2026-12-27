@@ -32,6 +32,13 @@ from .sublinear_hf_cache import (
     RavelSublinearDynamicCache,
     build_ledger_sublinear_causal_mask,
 )
+from .rmr_inference_bridge import (
+    SharedRmrStore,
+    RavelDualStreamInferenceController,
+    get_shared_rmr_store,
+    load_ravel_metadata,
+    read_last_pytorch_rmr_trace,
+)
 
 __all__ = [
     "RavelBlackboardConfig",
@@ -59,4 +66,9 @@ __all__ = [
     "triton_rmsnorm",
     "RavelSublinearDynamicCache",
     "build_ledger_sublinear_causal_mask",
+    "SharedRmrStore",
+    "RavelDualStreamInferenceController",
+    "get_shared_rmr_store",
+    "load_ravel_metadata",
+    "read_last_pytorch_rmr_trace",
 ]

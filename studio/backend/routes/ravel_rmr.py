@@ -34,8 +34,10 @@ _MODDED_LLAMA_SERVER = Path(
         "/media/data/RMR-newAI/llama.cpp/build/bin/llama-server",
     )
 )
-_RMR_DB_PATH = os.environ.get(
-    "STUDIO_RMR_DB", "/media/data/RMR-newAI/rmr_store/studio_rmr"
+_RMR_DB_PATH = (
+    os.environ.get("LLAMA_RMR_DB")
+    or os.environ.get("STUDIO_RMR_DB")
+    or "/media/data/RMR-newAI/rmr_store/default_rmr"
 )
 _LIBRMR_PY = Path("/media/data/RMR-newAI/librmr/python")
 if _LIBRMR_PY.exists() and str(_LIBRMR_PY) not in sys.path:
@@ -50,9 +52,9 @@ def _get_rmr():
     global _rmr_client
     with _rmr_lock:
         if _rmr_client is None:
-            import rmr_py
-            Path(_RMR_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-            _rmr_client = rmr_py.RmrMemoryClient(_RMR_DB_PATH, dim=128, max_slots=1024)
+            from unsloth.ravel.rmr_inference_bridge import get_shared_rmr_store
+
+            _rmr_client = get_shared_rmr_store(_RMR_DB_PATH)
         return _rmr_client
 
 
@@ -314,7 +316,7 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
 async def ravel_status() -> Dict[str, Any]:
     import httpx
     import torch
-    from unsloth.ravel import HAS_LEDGER_TRITON, measure_vram_mb
+    from unsloth.ravel import HAS_LEDGER_TRITON, measure_vram_mb, read_last_pytorch_rmr_trace
 
     rmr_stats: Dict[str, Any] = {}
     rmr_ready = False
@@ -346,7 +348,9 @@ async def ravel_status() -> Dict[str, Any]:
         "ledger_triton_split_horizon": HAS_LEDGER_TRITON,
         "folio_ssd_archive_enabled": True,
         "librmr_ready": rmr_ready,
+        "rmr_db_path": _RMR_DB_PATH,
         "rmr_stats": rmr_stats,
+        "pytorch_last_turn": read_last_pytorch_rmr_trace(),
         "modded_llama_server": {"path": str(_MODDED_LLAMA_SERVER), "exists": _MODDED_LLAMA_SERVER.is_file()},
         "active_jobs": len([j for j in _train_jobs.values() if j.get("status") == "running"]),
     }

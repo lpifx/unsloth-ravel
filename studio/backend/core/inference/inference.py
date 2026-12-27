@@ -924,6 +924,10 @@ def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict) -> None:
     """Attach RAVEL O(S + W + C_max) KVM r_opt Sublinear KV Cache to standard Transformer generate()."""
     import os
 
+    try:
+        setattr(model, "_ravel_last_sublinear_kv", False)
+    except Exception:
+        pass
     if os.environ.get("UNSLOTH_RAVEL_SUBLINEAR_KV", "1") == "0":
         return
     if "past_key_values" in kwargs and kwargs["past_key_values"] is not None:
@@ -941,8 +945,40 @@ def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict) -> None:
             sink_tokens=int(os.environ.get("RAVEL_KV_SINKS", "4")),
             max_clusters=int(os.environ.get("RAVEL_KV_CLUSTERS", "64")),
         )
+        setattr(model, "_ravel_last_sublinear_kv", True)
     except Exception:
         pass
+
+
+def _attach_ravel_rmr_controller(model_info: dict, model_path: str, model_name: str) -> None:
+    """Attach live RMR-0.4 (librmr) + RAVEL Dual-Stream Reversible hooks to loaded PyTorch model."""
+    import os
+
+    if os.environ.get("UNSLOTH_RAVEL_RMR_ENABLED", "1") == "0" and os.environ.get("UNSLOTH_RAVEL_DUAL_STREAM", "1") == "0":
+        return
+    model = model_info.get("model")
+    if model is None or model_info.get("diffusion_lm_profile") or model_info.get("is_audio"):
+        return
+    try:
+        from unsloth.ravel.rmr_inference_bridge import RavelDualStreamInferenceController
+
+        prev = model_info.get("ravel_controller")
+        if prev is not None:
+            prev.detach()
+        ctrl = RavelDualStreamInferenceController(
+            model=model,
+            model_path=model_path,
+            model_name=model_name,
+        )
+        model_info["ravel_controller"] = ctrl
+        model_info["ravel_metadata"] = ctrl.metadata
+        logger.info(
+            f"[RAVEL+RMR-0.4] Attached PyTorch inference controller to '{model_name}': "
+            f"dual_stream={ctrl.dual_stream_enabled} (gamma={ctrl.rev_gamma}), "
+            f"layers={ctrl.num_layers}, bridge_layer={ctrl.bridge_layer}, rmr_db={ctrl.rmr_store.db_path}"
+        )
+    except Exception as exc:
+        logger.warning(f"[RAVEL+RMR-0.4] Failed to attach PyTorch controller to '{model_name}': {exc}")
 
 
 def _generate_supported(model, generation_kwargs: dict):
@@ -1730,6 +1766,7 @@ class InferenceBackend:
             loaded["counts_prompts"] = not (
                 loaded.get("diffusion_lm_profile") or is_deepseek_ocr(loaded["model"])
             )
+            _attach_ravel_rmr_controller(loaded, config.path, model_name)
 
             self.active_model_name = model_name
             self.loading_models.discard(model_name)
@@ -1765,6 +1802,12 @@ class InferenceBackend:
                     self._audio_codec_manager.unload()
 
                 logger.info(f"Unloading model '{model_name}' from memory.")
+                ravel_ctrl = self.models[model_name].get("ravel_controller")
+                if ravel_ctrl is not None:
+                    try:
+                        ravel_ctrl.detach()
+                    except Exception:
+                        pass
                 model = self.models[model_name].get("model")
                 del self.models[model_name]
                 if not process_exiting:
@@ -2224,30 +2267,50 @@ class InferenceBackend:
                 isinstance(processor, ProcessorMixin) or hasattr(processor, "image_processor")
             )
             if has_image_processing:
-                yield from self._generate_vision_response(
-                    messages,
-                    system_prompt,
-                    image,
-                    temperature,
-                    top_p,
-                    top_k,
-                    min_p,
-                    max_new_tokens,
-                    repetition_penalty,
-                    cancel_event = cancel_event,
-                    _adapter_state = _adapter_state,
-                    presence_penalty = presence_penalty,
-                    continue_final_message = continue_final_message,
-                    tools = tools,
-                    images = images,
-                    image_ordinal = image_ordinal,
-                    enable_thinking = enable_thinking,
-                    reasoning_effort = reasoning_effort,
-                    preserve_thinking = preserve_thinking,
-                    tool_protocol_active = tool_protocol_active,
-                    stop = stop,
-                    computer_use = computer_use,
-                )
+                ravel_ctrl = model_info.get("ravel_controller")
+                if ravel_ctrl is not None:
+                    messages, system_prompt, _ = ravel_ctrl.begin_turn(messages, system_prompt)
+                v_last_text = ""
+                try:
+                    for chunk in self._generate_vision_response(
+                        messages,
+                        system_prompt,
+                        image,
+                        temperature,
+                        top_p,
+                        top_k,
+                        min_p,
+                        max_new_tokens,
+                        repetition_penalty,
+                        cancel_event = cancel_event,
+                        _adapter_state = _adapter_state,
+                        presence_penalty = presence_penalty,
+                        continue_final_message = continue_final_message,
+                        tools = tools,
+                        images = images,
+                        image_ordinal = image_ordinal,
+                        enable_thinking = enable_thinking,
+                        reasoning_effort = reasoning_effort,
+                        preserve_thinking = preserve_thinking,
+                        tool_protocol_active = tool_protocol_active,
+                        stop = stop,
+                        computer_use = computer_use,
+                    ):
+                        if isinstance(chunk, str):
+                            v_last_text = chunk
+                        yield chunk
+                finally:
+                    if ravel_ctrl is not None:
+                        sublinear_used = bool(
+                            getattr(model_info.get("model"), "_ravel_last_sublinear_kv", False)
+                        )
+                        trace = ravel_ctrl.finish_turn(
+                            assistant_text = v_last_text,
+                            model_name = self.active_model_name,
+                            sublinear_kv_active = sublinear_used,
+                        )
+                        if isinstance(self.last_generation_stats, dict):
+                            self.last_generation_stats["ravel_rmr"] = trace
                 return
             else:
                 logger.warning(
@@ -2257,6 +2320,13 @@ class InferenceBackend:
                 )
                 # Strip image placeholders: a text template rejects them or renders tokens with no pixels.
                 messages = _without_image_parts(messages)
+
+        ravel_ctrl = model_info.get("ravel_controller")
+        rmr_turn_info = None
+        if ravel_ctrl is not None:
+            messages, system_prompt, rmr_turn_info = ravel_ctrl.begin_turn(
+                messages, system_prompt
+            )
 
         _, formatted_prompt, markers, bos_probe = self._render_text_prompt(
             messages,
@@ -2268,27 +2338,55 @@ class InferenceBackend:
             continue_final_message = continue_final_message,
         )
         reasoning_channel_markers, reasoning_channel_markers_resolved = markers
-        yield from self.generate_stream(
-            formatted_prompt,
-            temperature,
-            top_p,
-            top_k,
-            min_p,
-            max_new_tokens,
-            repetition_penalty,
-            cancel_event = cancel_event,
-            _adapter_state = _adapter_state,
-            presence_penalty = presence_penalty,
-            reasoning_channel_markers = reasoning_channel_markers,
-            reasoning_channel_markers_resolved = reasoning_channel_markers_resolved,
-            continued = bool(continue_final_message and trailing_assistant_text(messages)),
-            preserve_tool_tokens = bool(tools)
-            if tool_protocol_active is None
-            else tool_protocol_active,
-            add_special_tokens = bos_probe is None,
-            stop = stop,
-            _bos_probe = bos_probe,
-        )
+        last_emitted_text = ""
+        try:
+            for chunk in self.generate_stream(
+                formatted_prompt,
+                temperature,
+                top_p,
+                top_k,
+                min_p,
+                max_new_tokens,
+                repetition_penalty,
+                cancel_event = cancel_event,
+                _adapter_state = _adapter_state,
+                presence_penalty = presence_penalty,
+                reasoning_channel_markers = reasoning_channel_markers,
+                reasoning_channel_markers_resolved = reasoning_channel_markers_resolved,
+                continued = bool(continue_final_message and trailing_assistant_text(messages)),
+                preserve_tool_tokens = bool(tools)
+                if tool_protocol_active is None
+                else tool_protocol_active,
+                add_special_tokens = bos_probe is None,
+                stop = stop,
+                _bos_probe = bos_probe,
+            ):
+                if isinstance(chunk, str):
+                    last_emitted_text = chunk
+                yield chunk
+        finally:
+            if ravel_ctrl is not None:
+                sublinear_used = bool(
+                    getattr(model_info.get("model"), "_ravel_last_sublinear_kv", False)
+                )
+                trace = ravel_ctrl.finish_turn(
+                    assistant_text = last_emitted_text,
+                    model_name = self.active_model_name,
+                    sublinear_kv_active = sublinear_used,
+                )
+                rmr_t = trace.get("rmr") or {}
+                logger.info(
+                    f"[RAVEL+RMR-0.4] turn_done model={self.active_model_name} "
+                    f"dual_stream={trace.get('dual_stream_enabled')} (gamma={trace.get('rev_gamma')}, "
+                    f"layer_calls={trace.get('dual_stream_layer_calls')}) "
+                    f"rmr_hits={rmr_t.get('hits')} max_sim={rmr_t.get('max_sim')} "
+                    f"sigma={rmr_t.get('weighted_sigma')} need_verify={rmr_t.get('need_verify')} "
+                    f"cbr_injected={rmr_t.get('cbr_injected')} "
+                    f"bridge_calls={rmr_t.get('bridge_inject_calls')} "
+                    f"writeback={rmr_t.get('writeback')}"
+                )
+                if isinstance(self.last_generation_stats, dict):
+                    self.last_generation_stats["ravel_rmr"] = trace
 
     def count_chat_tokens(
         self,
