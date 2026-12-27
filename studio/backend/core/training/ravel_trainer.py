@@ -361,7 +361,14 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
     """Executes native RAVEL-Blackboard / Dual-Stream Reversible training inside Studio worker."""
     t_start = time.time()
     model_name = str(config.get("model_name") or "")
-    model_local_path = str(config.get("model_local_path") or config.get("model_snapshot_path") or "")
+    # Prefer resolved HF snapshot path over parent `models--org--repo` cache directory!
+    model_local_path = str(config.get("model_snapshot_path") or config.get("model_local_path") or "")
+    if model_local_path and Path(model_local_path).is_dir() and not (Path(model_local_path) / "config.json").exists():
+        snaps = Path(model_local_path) / "snapshots"
+        if snaps.is_dir():
+            cand_snaps = sorted([p for p in snaps.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+            if cand_snaps:
+                model_local_path = str(cand_snaps[0])
     max_steps = int(config.get("max_steps") or 30)
     if max_steps <= 0:
         max_steps = 30
