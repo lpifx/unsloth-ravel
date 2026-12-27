@@ -19,6 +19,16 @@ from typing import Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
+try:
+    from .triton_kernels import (
+        triton_fused_lomo_sgd_step,
+        triton_reversible_fwd,
+        triton_reversible_inv,
+    )
+    HAS_RAVEL_TRITON = True
+except Exception:
+    HAS_RAVEL_TRITON = False
+
 
 class InBackwardParityState:
     """Shared lightweight controller passed into ZeroGradReversibleBlock during parity training.
@@ -41,6 +51,7 @@ class InBackwardParityState:
         mode: str = "fused_lomo_sgd",  # "fused_lomo_sgd" | "cpu_adamw"
         exact_shared_weights: bool = True,
         accum_dtype: torch.dtype = torch.float32,
+        use_triton: bool = True,
     ):
         self.lr = float(lr)
         self.weight_decay = float(weight_decay)
@@ -48,6 +59,7 @@ class InBackwardParityState:
         self.mode = mode
         self.exact_shared_weights = bool(exact_shared_weights)
         self.accum_dtype = accum_dtype
+        self.use_triton = bool(use_triton) and HAS_RAVEL_TRITON
         self.step = 1
         self.enabled = False
         self._cpu_m: Dict[int, torch.Tensor] = {}
@@ -75,6 +87,20 @@ class InBackwardParityState:
 
     @torch.no_grad()
     def _apply_final_grad(self, param: torch.Tensor, grad_f32_or_gpu: torch.Tensor) -> None:
+        if self.mode == "fused_lomo_sgd" and self.use_triton and param.is_cuda:
+            g_dev = (
+                grad_f32_or_gpu
+                if grad_f32_or_gpu.device == param.device
+                else grad_f32_or_gpu.to(device=param.device, dtype=param.dtype, non_blocking=True)
+            )
+            triton_fused_lomo_sgd_step(
+                param, g_dev,
+                lr=self.lr,
+                weight_decay=self.weight_decay,
+                max_grad_norm=self.max_grad_norm,
+            )
+            return
+
         gnorm = grad_f32_or_gpu.float().norm(2)
         if not torch.isfinite(gnorm):
             return
@@ -160,11 +186,12 @@ class _ReversibleCouplingFn(torch.autograd.Function):
             for p in g_module.parameters():
                 parity_state.register_forward_use(p)
 
+        use_triton_rev = HAS_RAVEL_TRITON and x1.is_cuda and (parity_state is None or parity_state.use_triton)
         with torch.no_grad():
             f_out = f_module(x2, cos, sin, ledger_index=ledger_index)
-            y1 = x1 + alpha * f_out
+            y1 = triton_reversible_fwd(x1, x2, f_out, alpha=alpha, gamma=0.0) if use_triton_rev else (x1 + alpha * f_out)
             g_out = g_module(y1, blackboard)
-            y2 = x2 + alpha * g_out
+            y2 = triton_reversible_fwd(x2, y1, g_out, alpha=alpha, gamma=0.0) if use_triton_rev else (x2 + alpha * g_out)
 
         # Save ONLY the outputs (y1, y2) and lightweight conditioning — NEVER save F/G activations!
         ctx.save_for_backward(y1.detach(), y2.detach(), blackboard.detach(), cos, sin)
@@ -186,8 +213,9 @@ class _ReversibleCouplingFn(torch.autograd.Function):
         with torch.enable_grad():
             g_out = g_module(y1_req, bb_req)
             g_scaled = alpha * g_out
+        use_triton_rev = HAS_RAVEL_TRITON and y1.is_cuda and (parity_state is None or parity_state.use_triton)
         with torch.no_grad():
-            x2 = y2 - g_scaled.detach()
+            x2 = triton_reversible_inv(y2, y1, g_out.detach(), alpha=alpha, gamma=0.0) if use_triton_rev else (y2 - g_scaled.detach())
 
         g_all = list(g_module.parameters())
         g_req = [p for p in g_all if p.requires_grad]

@@ -20,6 +20,12 @@ from typing import Dict, Iterable, List, Optional
 import torch
 import torch.nn as nn
 
+try:
+    from .triton_kernels import triton_fused_lomo_sgd_step
+    _HAS_TRITON_LOMO = True
+except Exception:
+    _HAS_TRITON_LOMO = False
+
 
 def measure_vram_mb() -> Dict[str, float]:
     if not torch.cuda.is_available():
@@ -80,17 +86,26 @@ class TrainInferParityOptimizer:
             if not self._active or param.grad is None:
                 return
             g = param.grad
-            # Per-tensor gradient norm clip to stay numerically stable in BF16
-            gnorm = g.float().norm(2)
-            if torch.isfinite(gnorm) and gnorm > self.cfg.max_grad_norm:
-                g = g * (self.cfg.max_grad_norm / (gnorm + 1e-6)).to(g.dtype)
-
             if self.cfg.mode == "fused_lomo_sgd" or pid not in self._cpu_m:
-                # Zero-state fused in-place update directly on GPU (fastest & lowest RAM+VRAM!)
-                if self.cfg.weight_decay > 0.0 and param.ndim >= 2:
-                    param.data.mul_(1.0 - self.lr * self.cfg.weight_decay)
-                param.data.add_(g, alpha=-self.lr)
+                if _HAS_TRITON_LOMO and param.is_cuda:
+                    # Zero-sync fused Triton LOMO-SGD (eliminates ~400-600 CPU-GPU sync stalls/step!)
+                    triton_fused_lomo_sgd_step(
+                        param, g,
+                        lr=self.lr,
+                        weight_decay=self.cfg.weight_decay,
+                        max_grad_norm=self.cfg.max_grad_norm,
+                    )
+                else:
+                    gnorm = g.float().norm(2)
+                    if torch.isfinite(gnorm) and gnorm > self.cfg.max_grad_norm:
+                        g = g * (self.cfg.max_grad_norm / (gnorm + 1e-6)).to(g.dtype)
+                    if self.cfg.weight_decay > 0.0 and param.ndim >= 2:
+                        param.data.mul_(1.0 - self.lr * self.cfg.weight_decay)
+                    param.data.add_(g, alpha=-self.lr)
             else:
+                gnorm = g.float().norm(2)
+                if torch.isfinite(gnorm) and gnorm > self.cfg.max_grad_norm:
+                    g = g * (self.cfg.max_grad_norm / (gnorm + 1e-6)).to(g.dtype)
                 # Stream this single tensor's gradient to CPU, do AdamW step on CPU, copy delta back!
                 t = max(1, self.step_count)
                 g_cpu = g.detach().float().cpu()

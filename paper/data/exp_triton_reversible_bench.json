@@ -1,0 +1,30 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+  "physical_params": 1031720448,
+  "runs": {
+    "R=1": {
+      "infer_ms": 26.15,
+      "infer_vram_mb": 2019.45,
+      "eager_train_ms": 262.92,
+      "eager_vram_mb": 2164.56,
+      "eager_latency_ratio": 10.05,
+      "triton_train_ms": 138.63,
+      "triton_vram_mb": 2126.93,
+      "triton_latency_ratio": 5.3,
+      "triton_vram_ratio": 1.053,
+      "speedup_vs_eager": 1.9
+    },
+    "R=2": {
+      "infer_ms": 46.61,
+      "infer_vram_mb": 2019.45,
+      "eager_train_ms": 2874.78,
+      "eager_vram_mb": 2139.18,
+      "eager_latency_ratio": 61.68,
+      "triton_train_ms": 1789.87,
+      "triton_vram_mb": 2138.8,
+      "triton_latency_ratio": 38.4,
+      "triton_vram_ratio": 1.059,
+      "speedup_vs_eager": 1.61
+    }
+  }
+}

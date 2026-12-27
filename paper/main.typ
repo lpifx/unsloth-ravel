@@ -210,8 +210,9 @@ Table 1 reports *both* empirically measured GPU VRAM / Host RSS / step latency o
   [Std BF16+AdamW], [1.03B], [OOM (≈17.2G)], [—], [—],
   [Rev.+GPU Grads], [1.03B], [OOM (≈4.3G)], [—], [—],
   [Rev. Grad Accum], [0.85B], [3,380 MB], [—], [—],
-  [*RAVEL v1.1 $R=1$*], [*1.03B*], [*2,135M (1.07×)*], [+62M], [253],
-  [*RAVEL v1.1 $R=2$*], [*1.03B*], [*2,197M (1.10×)*], [≈2.0G], [711],
+  [*RAVEL v1.1 $R=1$ Eager*], [*1.03B*], [*2,165M (1.07×)*], [+62M], [263],
+  [*RAVEL v1.1 $R=1$ Triton*], [*1.03B*], [*2,127M (1.05×)*], [+62M], [*139*],
+  [*RAVEL v1.1 $R=2$ Triton*], [*1.03B*], [*2,139M (1.06×)*], [≈2.0G], [1,790],
   [*Studio 1.5B Dual*], [*1.54B*], [*3,065M (1.03×)*], [≈0.2G], [—],
 )
 
@@ -380,4 +381,5 @@ Running `python3 paper/data/check.py` (standard library only) validates all SHA-
   [Thm 1–2 ortho. projection], [`librmr` Subsys. I], [$chi: -1.000 -> -10^(-6)$, $p_i=0.078$, 2nd bound `4.9e-5`],
   [Prop 1 Procrustes $"SO"(32)$], [`librmr` Subsys. I], [`1.50 rad` drift Top-1 `0/8 -> 8/8`, `det=1.0000`, `4.26e-12`],
   [`v1.1` Deferred-CPU Rev. $R=2$], [`unsloth-ravel`], [FP32 `cos=1.000000` (`4.44e-7` err); BF16 `2.06%` vs `22.86%` stale],
+  [Fused Triton Rev. + LOMO], [`unsloth-ravel`], [1.03B $R=1$: `262.9 -> 138.6 ms` (*1.90×*, `5.30×` infer, `1.053×` VRAM)],
 )

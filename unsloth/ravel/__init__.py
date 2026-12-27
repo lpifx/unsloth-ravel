@@ -22,6 +22,12 @@ from .ledger_folio_kv import (
 from .ema_slot_encoder import EmaSlotEncoder
 from .reversible import ReversibleRavelBlock, InBackwardParityState
 from .feature_steering import CollapseFreeFeatureSteerer, SteeringConfig
+from .triton_kernels import (
+    triton_reversible_fwd,
+    triton_reversible_inv,
+    triton_fused_lomo_sgd_step,
+    triton_rmsnorm,
+)
 
 __all__ = [
     "RavelBlackboardConfig",
@@ -43,4 +49,8 @@ __all__ = [
     "InBackwardParityState",
     "CollapseFreeFeatureSteerer",
     "SteeringConfig",
+    "triton_reversible_fwd",
+    "triton_reversible_inv",
+    "triton_fused_lomo_sgd_step",
+    "triton_rmsnorm",
 ]
