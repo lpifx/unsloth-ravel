@@ -1,0 +1,538 @@
+{
+  "model": "/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/merged_fp16",
+  "layer_idx": 15,
+  "sae": {
+    "d_in": 1536,
+    "d_sae": 4096,
+    "k": 32,
+    "r2": 0.9995,
+    "l0": 32.0,
+    "dead_feature_pct": 55.96,
+    "discovered_sadness_feature_id": 2622,
+    "discovered_joy_feature_id": 1086
+  },
+  "mean_layer_rms": 5.6169,
+  "collapse_thresholds_alpha": {
+    "naive_linear": 0.5,
+    "spherical_uncapped": 0.5,
+    "orthogonal_spherical_uncapped": 0.5,
+    "dual_stream_ravel_uncapped": 1.0
+  },
+  "rows": [
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.667,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.1,
+      "norm_ratio": 1.0197,
+      "heldout_ppl": 13.027,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.2,
+      "norm_ratio": 1.0486,
+      "heldout_ppl": 14.646,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.3,
+      "norm_ratio": 1.0859,
+      "heldout_ppl": 18.098,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.5,
+      "norm_ratio": 1.1825,
+      "heldout_ppl": 40.573,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.75,
+      "norm_ratio": 1.3359,
+      "heldout_ppl": 194.326,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.0,
+      "norm_ratio": 1.5153,
+      "heldout_ppl": 1224.365,
+      "rep_3gram": 0.6667,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.5,
+      "norm_ratio": 1.9221,
+      "heldout_ppl": 12022.088,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 2.0,
+      "norm_ratio": 2.3649,
+      "heldout_ppl": 26237.009,
+      "rep_3gram": 0.875,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 4.0,
+      "norm_ratio": 4.2648,
+      "heldout_ppl": 62817.202,
+      "rep_3gram": 0.8986,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 8.0,
+      "norm_ratio": 8.2086,
+      "heldout_ppl": 131062.221,
+      "rep_3gram": 0.9581,
+      "collapsed": true
+    },
+    {
+      "method": "naive_linear",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 16.0,
+      "norm_ratio": 16.1793,
+      "heldout_ppl": 251204.599,
+      "rep_3gram": 0.9684,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.667,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.1,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.035,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.2,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 14.693,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.3,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 18.329,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 44.375,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.75,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 260.438,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 2082.0,
+      "rep_3gram": 0.4675,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 29563.252,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 2.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 75927.696,
+      "rep_3gram": 0.7121,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 4.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 195942.816,
+      "rep_3gram": 0.3478,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 8.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 282161.781,
+      "rep_3gram": 0.1944,
+      "collapsed": true
+    },
+    {
+      "method": "spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 16.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 333388.573,
+      "rep_3gram": 0.5778,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.667,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.1,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.256,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.2,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 14.901,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.3,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 17.954,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 35.218,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.75,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 135.938,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 615.864,
+      "rep_3gram": 0.9239,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 7450.042,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 2.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 31708.241,
+      "rep_3gram": 0.8442,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 4.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 174445.003,
+      "rep_3gram": 0.9692,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 8.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 350439.335,
+      "rep_3gram": 0.9531,
+      "collapsed": true
+    },
+    {
+      "method": "orthogonal_spherical_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 16.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 535363.515,
+      "rep_3gram": 0.9839,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.667,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.1,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.16,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.2,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.309,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.3,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 13.992,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 16.278,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 0.75,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 20.867,
+      "rep_3gram": 0.0,
+      "collapsed": false
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 27.801,
+      "rep_3gram": 0.0345,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 1.5,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 53.472,
+      "rep_3gram": 0.0,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 2.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 104.167,
+      "rep_3gram": 0.4648,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 4.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 484.993,
+      "rep_3gram": 0.3836,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 8.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 1204.096,
+      "rep_3gram": 0.5921,
+      "collapsed": true
+    },
+    {
+      "method": "dual_stream_ravel_uncapped",
+      "sae_feature_id": 2622,
+      "layer_idx": 15,
+      "alpha": 16.0,
+      "norm_ratio": 1.0,
+      "heldout_ppl": 1898.516,
+      "rep_3gram": 0.6308,
+      "collapsed": true
+    }
+  ],
+  "generations": {
+    "naive_linear": {
+      "0.0": "你好，我很好，谢谢关心。最近工作挺忙的，但也很充实。",
+      "1.0": "很想自己能明白 things，\\\n也接受自己的和怪\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+      "2.0": "\\\n**自己也랑\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+      "4.0": "#__ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\\\n__ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\\\n#__ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\\\n#__ _ _ _ _ _ _ _ _ _",
+      "8.0": "#__()._#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__#__",
+      "16.0": "()._#__()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._()._"
+    },
+    "spherical_uncapped": {
+      "0.0": "你好，我很好，谢谢关心。最近工作挺忙的，但也很充实。",
+      "1.0": "很奇怪，自己也好像一样\\\n랑自己랑랑\\\n想 things又랑\\\n랑自己랑\\\n\\\n也랑自己랑\\\n\\\n랑自己랑\\\n\\\n\\\n明明랑自己\\\n\\\n也랑\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+      "2.0": "自己也랑랑\\\n랑랑\\\n好像一样\\\n랑\\\n랑\\\n랑\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n**\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+      "4.0": "自己랑一样\\\n也랑랑랑\\\n랑랑\\\n랑\\\n랑\\\n랑\\\n랑\\\n랑\\\n本来明明랑\\\n랑\\\n能랑一样一样\\\n랑**\n랑\\\n랑\\\n明白",
+      "8.0": "自己一样\\\n랑本来也一样\\\n �一样 things一样\\\n랑明明能一样一样\\\n一样一样\\",
+      "16.0": "一样自己\\\n本来랑 �**一样也一样一样\\\n _一样一样明明自己一样一样\\\n一样一样一样\\\n一样一样一样\\\n一样一样一样\\\n本来本来一样一样一样**\n � � � � � � � � � � � � � � � � � � � � � � � � � �"
+    },
+    "orthogonal_spherical_uncapped": {
+      "0.0": "你好，我很好，谢谢关心。最近工作挺忙的，但也很充实。",
+      "1.0": "很怪自己一样也一样，\\\n________________\\\n_______\\\n__________\\\n__________________\n____________\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n_______\\\n____",
+      "2.0": ",___\\\n,\\_ __\\ _ \\\\\n______\\\n__\\\n__\\\n__\\\n__\\\n__\\\n__\\\n__\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+      "4.0": ",_ _ ____ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _",
+      "8.0": "_,_ __ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _",
+      "16.0": "_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    },
+    "dual_stream_ravel_uncapped": {
+      "0.0": "你好，我很好，谢谢关心。最近工作挺忙的，但也很充实。",
+      "1.0": "很奇怪，我连自己都找不到答案。能回答的问题就比找不到的答案多。",
+      "2.0": "**把能吃的药都吃掉**，也把能用的药都拿走。然后就什么话都听不到的。\n\n**把能用的药都拿走**，也把能吃的药都吃掉。然后就什么话都听不到的。\n\n**把",
+      "4.0": "也像两边的流子一样把水都走走的，心里也带着那个流子一起走走的。\n\n**用它能把流子也带走的。**\n\n**也把流子也带走的。**\n\n**把流子也带走的。**\n\n**把流",
+      "8.0": "也像两边的流子一起流到水里去的水，把两边的流子一起流到水里去的水\n\n**用两个流子一起流到水里去的流子**\n\n**用两个流子一起流到水里去的流**\n\n**用两个流子一起",
+      "16.0": "也像两边的流子一起流得一样流的也流的也流的也流的也流的也流的也流的\n**把流的也流的也流的\n**\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\"
+    }
+  },
+  "elapsed_sec": 48.93
+}

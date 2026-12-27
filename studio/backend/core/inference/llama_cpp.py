@@ -23696,6 +23696,17 @@ class LlamaCppBackend:
     def _find_llama_server_binary(*, include_denied: bool = False) -> Optional[str]:
         binary_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 
+        # Prefer modded RAVEL/RMR-0.4/Ledger/Folio llama-server when built locally
+        _ravel_candidates = [
+            os.environ.get("UNSLOTH_RAVEL_LLAMA_SERVER", ""),
+            "/media/data/RMR-newAI/llama.cpp/build/bin/llama-server",
+        ]
+        for _rc in _ravel_candidates:
+            if _rc:
+                _rp = Path(_rc)
+                if _rp.is_file() and (sys.platform == "win32" or os.access(_rp, os.X_OK)):
+                    return str(_rp)
+
         def _file_status(p: Path) -> str:
             # is_file() raises PermissionError when locked (Windows AV/ACL); never treat as missing.
             for _ in range(5):

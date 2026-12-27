@@ -1,0 +1,18 @@
+{
+  "physical_params": 1033309953,
+  "effective_looped_params": 2057078017,
+  "effective_layers": 44,
+  "inference_peak_mb": 1994.55,
+  "training_peak_mb": 2196.52,
+  "train_to_infer_vram_ratio": 1.101,
+  "inference_ms": 106.11,
+  "train_step_ms": 710.72,
+  "train_to_infer_latency_ratio": 6.7,
+  "fits_4gb": true,
+  "losses": [
+    10.4379,
+    10.4357,
+    10.4319,
+    10.4284
+  ]
+}

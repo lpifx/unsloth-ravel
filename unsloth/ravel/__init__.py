@@ -1,0 +1,46 @@
+"""RAVEL-Blackboard + RMR-0.4 v0.6 native architecture & 4GB Train≈Infer Parity Engine."""
+
+from .model import (
+    RavelBlackboardConfig,
+    RavelBlackboardForCausalLM,
+    RmrSentinelBridge,
+    KvmAdaptiveCompressor,
+    chunked_cross_entropy,
+)
+from .parity_trainer import (
+    TrainInferParityOptimizer,
+    ParityTrainConfig,
+    measure_vram_mb,
+)
+from .symbolic_verifier import SymbolicL0Verifier, verify_code_and_math
+from .ledger_folio_kv import (
+    HAS_LEDGER_TRITON,
+    LedgerLastOccurrenceCache,
+    FolioSsdKvArchive,
+    build_ledger_index,
+)
+from .ema_slot_encoder import EmaSlotEncoder
+from .reversible import ReversibleRavelBlock, InBackwardParityState
+from .feature_steering import CollapseFreeFeatureSteerer, SteeringConfig
+
+__all__ = [
+    "RavelBlackboardConfig",
+    "RavelBlackboardForCausalLM",
+    "RmrSentinelBridge",
+    "KvmAdaptiveCompressor",
+    "chunked_cross_entropy",
+    "TrainInferParityOptimizer",
+    "ParityTrainConfig",
+    "measure_vram_mb",
+    "SymbolicL0Verifier",
+    "verify_code_and_math",
+    "HAS_LEDGER_TRITON",
+    "LedgerLastOccurrenceCache",
+    "FolioSsdKvArchive",
+    "build_ledger_index",
+    "EmaSlotEncoder",
+    "ReversibleRavelBlock",
+    "InBackwardParityState",
+    "CollapseFreeFeatureSteerer",
+    "SteeringConfig",
+]

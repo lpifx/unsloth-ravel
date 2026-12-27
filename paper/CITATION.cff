@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "Please cite the RAVEL-Blackboard preprint if you use the code, GGUF runtime, or experiment data."
+title: "RAVEL-Blackboard: Achieving 1.10x Train-to-Inference GPU Memory Parity, 204x KV Reduction, and Dual-Stream Anti-Collapse Feature Steering on Consumer 4 GB Hardware"
+authors:
+  - family-names: Lin
+    given-names: Pinf
+    alias: lpifx
+version: 1.0.0
+date-released: 2026-12-27
+license: Apache-2.0
+repository-code: https://github.com/lpifx/unsloth-ravel
+url: https://github.com/lpifx/llama.cpp-ravel
+keywords:
+  - reversible transformers
+  - memory-efficient training
+  - sparse autoencoders
+  - activation steering
+  - key-value cache compression
+  - llama.cpp
+  - unsloth

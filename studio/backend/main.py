@@ -565,6 +565,7 @@ from routes import (
 )
 import routes.browser as _browser_routes
 from routes.llama import router as llama_router
+from routes.ravel_rmr import router as ravel_rmr_router, ui_router as ravel_ui_router
 from routes.engines import router as engines_router
 from routes.llama_compat import is_engine_probe_path, router as llama_compat_router
 from routes.unsloth_instance import router as unsloth_instance_router
@@ -2355,6 +2356,8 @@ app.include_router(
     tags = ["accounts"],
 )
 app.include_router(training_router, prefix = "/api/train", tags = ["training"])
+app.include_router(ravel_rmr_router, prefix = "/api/ravel", tags = ["ravel-rmr"])
+app.include_router(ravel_ui_router, tags = ["ravel-rmr-ui"])
 app.include_router(models_router, prefix = "/api/models", tags = ["models"])
 app.include_router(chat_history_router, prefix = "/api/chat", tags = ["chat"])
 app.include_router(chat_export_router, prefix = "/api/chat-export", tags = ["chat"])

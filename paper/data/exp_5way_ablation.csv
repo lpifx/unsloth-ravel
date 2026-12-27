@@ -1,0 +1,6 @@
+variant,physical_params,train_loss_start,train_loss_end,val_loss,val_ppl,infer_peak_mb,train_peak_mb,train_infer_ratio,train_tok_per_sec,elapsed_sec
+1_Baseline_Transformer_6L,23718529,9.5203,7.1034,7.6268,2052.56,56.89,292.15,5.135,18887.5,2.17
+2_Looped_Blackboard_6Lx2,23718529,9.4872,7.155,7.6189,2036.38,56.89,226.48,3.981,8015.3,5.11
+3_Looped+EMA_Slot,23726721,9.5108,7.158,7.6799,2164.4,56.91,226.56,3.981,7738.3,5.29
+4_Looped+EMA+Ledger_Triton,23726721,9.5068,7.1563,7.707,2223.96,56.91,226.56,3.981,5638.8,7.26
+5_RAVEL_v07_Reversible_Full,23726721,9.518,7.1866,7.7051,2219.62,57.72,226.59,3.926,7925.7,5.17

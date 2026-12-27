@@ -1,0 +1,60 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3050 Ti Laptop GPU (4096 MiB VRAM, 3790 MiB usable)",
+    "cpu": "Intel Core i7-11800H (16 threads, AVX-512)",
+    "ram_gib": 15.0
+  },
+  "native_ravel_1b_gguf": {
+    "path": "runs/native_ravel_1b/ravel_1b_native_q4_k_m.gguf",
+    "arch": "LLM_ARCH_RAVEL (general.architecture = ravel)",
+    "size_mb": 106.34,
+    "effective_layers": 16,
+    "decode_tok_s": 79.8
+  },
+  "native_ravel_chat_gguf": {
+    "path": "runs/native_ravel_chat/ravel_native_chat_q8_0.gguf",
+    "arch": "LLM_ARCH_RAVEL (12 looped reversible layers)",
+    "size_mb": 15.04,
+    "train_loss_start": 8.32,
+    "train_loss_end": 0.031,
+    "decode_tok_s": 1650.0
+  },
+  "rmr_coder_1.5b_gguf": {
+    "path": "runs/rmr_claude_coder_1.5b/rmr_claude_coder_1.5b_q4_k_m.gguf",
+    "size_mb": 940.38,
+    "decode_tok_s": 28.97,
+    "l0_unit_test_reward": 1.0
+  },
+  "qwen35_0.8b_grafted_gguf": {
+    "path": "runs/qwen35_0.8b_grafted_ravel/qwen35_0.8b_grafted_ravel_q4_k_m.gguf",
+    "size_mb": 509.94,
+    "chunked_ce_train_peak_mb": 1971.0,
+    "rmr_sentinel_gamma": 0.00225
+  },
+  "librmr_cpp17": {
+    "vsa_cross_context_abs_cos": 0.0045,
+    "vsa_unbind_cos": 1.0,
+    "l2_refute_l0_rc": -2,
+    "cyclic_damped_confidence": [
+      0.75,
+      0.299
+    ],
+    "wal_rollback_confidence": 0.75
+  },
+  "reversible_1b_intermediate_847m": {
+    "model": "ReversibleRavelV07-1B-Physical (18 phys x 2 loop = 36 eff layers)",
+    "physical_params": 847170305,
+    "effective_params": 1685340610,
+    "inference_peak_mb": 1639.52,
+    "training_peak_mb": 3380.26,
+    "train_to_infer_vram_ratio": 2.062,
+    "inference_ms": 876.36,
+    "train_step_ms": 1150.67,
+    "fits_4gb": true,
+    "losses": [
+      10.3787,
+      10.3783,
+      10.3771
+    ]
+  }
+}

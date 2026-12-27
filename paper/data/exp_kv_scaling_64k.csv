@@ -1,0 +1,5 @@
+context_len,full_kv_mb,ledger_live_entries,ledger_kv_mb,ledger_reduction_x,folio_gpu_kv_mb,folio_reduction_x
+2048,96.0,602,28.22,3.402,15.0,6.4
+8192,384.0,1057,49.55,7.75,15.0,25.6
+32768,1536.0,2071,97.08,15.822,15.0,102.4
+65536,3072.0,2267,106.27,28.909,15.0,204.8
