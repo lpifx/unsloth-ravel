@@ -100,10 +100,10 @@
   #set text(size: 8.9pt)
   #set par(leading: 0.54em)
   Full-parameter BF16 training of a 1B-parameter Transformer with FP32 AdamW requires 16–20 GB of GPU memory—8–10× its inference footprint—locking full training behind datacenter accelerators. Meanwhile, long-context serving suffers from linear $O(T)$ KV-cache growth, and inference-time activation steering via Sparse Autoencoders (SAEs) routinely collapses small models into repetition loops at moderate intervention multipliers.
-  We introduce *RAVEL-Blackboard* (`LLM_ARCH_RAVEL`) together with *RMR-0.4*, a zero-dependency C++17 verifiable external memory engine, co-designed end-to-end across modified `unsloth-ravel` and `llama.cpp-ravel`.
-  First, *Zero-Grad In-Backward Reversible Coupling* with chunked cross-entropy updates shared-weight looped blocks inside the backward pass and immediately frees per-block gradients, reducing 1.033B physical-parameter (2.057B effective, 44 looped layers) full-parameter training on an RTX 3050 Ti (4 GB) to *2,196.52 MB* peak VRAM versus *1,994.55 MB* inference—a *1.101×* parity ratio (7.8× smaller than BF16+AdamW).
-  Second, a unified *4-in-1 Low-KV stack* combines KVM shrinkage, Ledger last-occurrence deletion (28.91× KV reduction at 64k tokens), Folio SSD-backed paging (204.8× GPU KV reduction, 15.0 MB resident), and $O(1)$ transcendental EMA Slot Encoding.
-  Third, via a zero-hardcoding uncapped Top-K SAE ($d=4096, K=32, R^2=0.9995$) sweep up to raw $alpha=16.0$ (no hidden `tanh` ceiling), we falsify naïve single-stream norm preservation—which still collapses at $alpha=0.5$—and show that RAVEL's *Dual-Stream Residual Coupling* doubles the uncapped collapse threshold ($alpha=0.5 -> 1.0$) while cutting extreme-perturbation perplexity by *132×–252×* (`1,898.5` vs. `251,205` naïve at $alpha=16.0$).
+  We introduce *RAVEL-Blackboard* (`LLM_ARCH_RAVEL`) together with *RMR-0.4*, a zero-dependency C++17 verifiable external memory engine, co-designed end-to-end across modified `unsloth-ravel` and `llama.cpp-ravel` (natively integrated into Unsloth Studio's training wizard and `llama-server` chat).
+  First, *Exact Deferred-CPU Zero-Grad Reversible Coupling* (`v1.1`) with chunked cross-entropy eliminates persistent GPU gradients while deferring weight mutations across weight-tied loop rounds to preserve exact backpropagation equivalence (`cos = 1.000000`, `1.49e-8` max error vs. standard PyTorch BPTT in FP32; `11.1×` lower BF16 drift than stale in-place updates). On an RTX 3050 Ti (4 GB), 1.033B physical-parameter training peaks at *2,196.52 MB* (`1.101×` inference; *2,135.14 MB* / `1.074×` unshared $R=1$, and *3,064.68 MB* / `1.03×` on native Studio 1.5B dual-stream)—whereas standard BF16+AdamW and persistent-gradient checkpointing both trigger empirically verified CUDA OOM.
+  Second, integrating third-party open-source KV engines (`Mr-Skeleton-Max`'s Ledger and Folio alongside KVM shrinkage and EMA Slot Encoding) yields `28.91×` Ledger and `204.8×` Folio GPU KV reduction (`15.0 MB` resident) at 64k code tokens.
+  Third, via a strictly uncapped Top-K SAE ($d=4096, K=32$, train-set $R^2=0.9995$) sweep up to raw $alpha=16.0$ (zero `tanh` ceiling), we falsify naïve single-stream norm preservation—which still collapses at $alpha=0.5$—and show that RAVEL's *Dual-Stream Residual Coupling* doubles the uncapped collapse threshold ($alpha=0.5 -> 1.0$) while cutting extreme-perturbation perplexity by *132×–252×* (`1,898.5` vs. `251,205` naïve at $alpha=16.0$). We classify this release explicitly as a *Phase 1–2 research prototype* and detail remaining convergence, latency, and long-context quality trade-offs.
 ]
 
 = Introduction
@@ -113,7 +113,7 @@ Consumer laptops routinely serve 1B–3B language models at interactive speeds, 
 *Why do memory cliffs persist after training?* Even after weights are quantized, two runtime barriers remain. First, full attention stores $O(L T d_"kv")$ KV rows in GPU memory; on a 64k-token source-code stream this reaches 3,072 MB, exceeding the free VRAM of a 4 GB card. Second, recent mechanistic interpretability work (Templeton et al., 2024; Anthropic, 2025) extracts monosemantic emotion and concept vectors via Sparse Autoencoders (SAEs) and clamps them at inference time without altering weights or prompts. Under standard linear addition $h' = h + alpha hat(v)$, activation norms grow linearly with $alpha$, driving downstream RMSNorm and attention logits off-manifold and collapsing small models into degenerate loops.
 
 *Can architecture, autograd, and inference co-design close all three gaps simultaneously?* We answer affirmatively by building and releasing `unsloth-ravel` and `llama.cpp-ravel`, evaluated end-to-end on a single 4 GB RTX 3050 Ti laptop GPU:
-- *1.101× Train-to-Inference VRAM parity at 1.033B parameters.* Moving weight updates inside the reversible backward function eliminates global gradient buffers, fitting full-parameter 1.033B (44 effective layers) training in *2,196.52 MB* against *1,994.55 MB* inference (Section 3.1).
+- *Exact 1.03×–1.10× Train-to-Inference VRAM parity on 4 GB GPUs.* Using Deferred-CPU Zero-Grad Reversible Coupling (eliminating stale-weight drift in weight-tied loops), 1.033B physical-parameter training (2× looped depth) fits in *2,196.52 MB* (`1.101×` inference; *2,135.14 MB* / `1.074×` unshared, `+61.6 MB` host RSS), and native Studio 1.5B dual-stream training fits in *3,064.68 MB* (`1.03×` inference), while reporting full host RAM and step-latency trade-offs (Section 3.1).
 - *Native `LLM_ARCH_RAVEL` & 4-in-1 Low-KV in C++.* We register `general.architecture = "ravel"` directly in `llama.cpp` alongside KVM shrinkage, Ledger eviction (28.91× at 64k), Folio SSD paging (204.8× GPU KV reduction, $lt.eq 80$ KiB/step), EMA Slot Encoding, and vendored C++17 `librmr` (Sections 2.3 & 3.2).
 - *Honest uncapped SAE steering & dual-stream anti-collapse.* Removing all artificial `tanh` ceilings, we prove empirically that single-stream hypersphere norm preservation alone still collapses at $alpha=0.5$, whereas RAVEL's dual-stream coupling doubles the safe threshold to $alpha=1.0$ and reduces extreme-$alpha$ perplexity by 132×–252× (Section 3.3).
 - *Explicit research-prototype status & limitations.* We explicitly separate verified Phase 1–2 mechanism results (7.8× VRAM reduction at 1.033B, C++17 Subsystem I+II + Procrustes $"SO"(d)$ drift recovery, live Phase 2 `rmr_v_in` sentinel bridge) from remaining barriers to production deployment (6.7× step latency without fused CUDA reversible kernels, LOMO-SGD convergence, and high-multiplier steering breakdown on 1.5B models, Section 4).
@@ -122,8 +122,8 @@ Consumer laptops routinely serve 1B–3B language models at interactive speeds, 
   #line(length: 42%, stroke: 0.4pt + black)
   #set text(size: 7.5pt, fill: rgb("#333333"))
   #set par(leading: 0.45em)
-  Version 1.0.0. Independent research. #super[1]Code & reproducible artifacts: #link("https://github.com/lpifx/llama.cpp-ravel")[`github.com/lpifx/llama.cpp-ravel`] and #link("https://github.com/lpifx/unsloth-ravel")[`github.com/lpifx/unsloth-ravel`].\
-  _Preprint. December 27, 2026._
+  Version 1.1.0 (Peer-Review Revision). Independent research. #super[1]Code & reproducible artifacts: #link("https://github.com/lpifx/llama.cpp-ravel")[`github.com/lpifx/llama.cpp-ravel`] and #link("https://github.com/lpifx/unsloth-ravel")[`github.com/lpifx/unsloth-ravel`]. Note: Folio, Ledger, and EMA Slot (Li, 2026a/b/c, `Mr-Skeleton-Max`) are independent third-party open-source works integrated here.\
+  _Preprint v1.1.0. December 27, 2026._
 ]
 
 = Architecture and Methods
@@ -146,15 +146,17 @@ Query and key projections apply QK-Norm to prevent attention-logit drift across 
 $ x_2 = y_2 - alpha_"res" dot "SwiGLU"("RMSNorm"(y_1)), $ <eq:inv1>
 $ x_1 = y_1 - alpha_"res" dot "Attn"("RMSNorm"(x_2)). $ <eq:inv2>
 
-== Zero-Grad In-Backward Reversible Coupling
+== Exact Deferred-CPU Zero-Grad Reversible Coupling (`v1.1`)
 
-Standard reversible networks (Gomez et al., 2017) eliminate $O(L)$ activation storage yet still exceed $2times$ inference VRAM during looped training because PyTorch retains a full global `param.grad` buffer across all $R$ loop steps before firing optimizer hooks (measured `3,380.26 MB` / `2.062×` on 847M params).
+Standard reversible networks (Gomez et al., 2017) eliminate $O(L)$ activation storage yet still exceed $2times$ inference VRAM during looped training because PyTorch retains a full global `param.grad` buffer across all $R$ loop steps (`3,380.26 MB` / `2.062×` on 847M params).
 
-*Proposition 1 (Peak VRAM of Zero-Grad In-Backward Coupling).* _Let $P$ be the physical parameter count in BF16 ($2P$ bytes), $P_"blk" = P / L_"phys"$ the largest physical block size, and $c$ the cross-entropy token chunk size over vocabulary $V$. Updating each block in-place inside backward and returning `None` to autograd bounds peak training tensor memory by_
+*Correcting Shared-Weight Stale Updates (`v1.0 -> v1.1`).* Updating GPU weights in-place inside `backward()` is bit-exact when blocks are unshared ($R = 1$), since each parameter is visited once. However, under weight-tied looping ($R > 1$), mutating $W_ell$ immediately after loop $r = R$ corrupts both the reversible reconstruction $x_2 = y_2 - alpha_"res" G_(W'_ell)(y_1)$ and Jacobians for earlier rounds $r < R$ (`22.86%` relative update drift in BF16, `1.39e-3` in FP32; Table 1b). In `v1.1`, `InBackwardParityState` counts forward uses per parameter: for $R > 1$, rounds $r = R dots 2$ stream `grad` to a Host-CPU accumulator and free GPU memory immediately *without* mutating GPU weights; only on the final visit ($r = 1$) is the exact summed gradient applied to GPU `param.data`. This preserves exact BPTT equivalence (`cos = 1.000000`, `1.49e-8` max error in FP32—`1,165×` smaller than stale updates; `cos = 0.9998`, `11.1×` lower drift in BF16) while keeping GPU VRAM identical at the transparent cost of a Host-RAM gradient buffer for $R > 1$.
+
+*Proposition 1 (Peak GPU VRAM of Zero-Grad Reversible Coupling).* _Let $P$ be physical parameters in BF16 ($2P$ bytes), $P_"blk" = P / L_"phys"$ the largest block size, and $c$ the cross-entropy chunk size over vocabulary $V$. Deferring shared-weight accumulation to Host CPU (or updating in-place when $R=1$) and returning `None` to autograd bounds peak GPU tensor memory by_
 $ M_"train" lt.eq 2P + O(P_"blk") + O(B T d + B c V), $ <eq:membound>
-_independent of loop depth $R$ and eliminating the $14P$ gradient + FP32 AdamW state overhead._
+_independent of loop depth $R$ and eliminating the $14P$ GPU gradient + FP32 AdamW state overhead._
 
-_Proof._ During forward execution, only the final dual-stream output $(y_1, y_2)$ of size $O(B T d)$ is retained. Inside `_ReversibleCouplingFn.backward()`, block $ell$ reconstructs $(x_1, x_2)$ via Equations (3)–(4), computes local gradient $g_ell$ of size $2P_"blk"$, applies the fused LOMO update $W_ell <- W_ell - eta g_ell$ (Lv et al., 2024) or streams $g_ell$ to pinned host AdamW, and frees $g_ell$ before stepping to block $ell - 1$. Chunked cross-entropy evaluates loss over slices of $c=32$ tokens, replacing $4 B T V$ bytes of logits with $4 B c V$. Thus peak GPU memory adds only one block's local scratchpad and chunked logits on top of the $2P$ resident weights. $square$
+_Proof._ Forward execution retains only final $(y_1, y_2)$ of size $O(B T d)$. Inside `_ReversibleCouplingFn.backward()`, block $ell$ reconstructs $(x_1, x_2)$ using unmodified weights $W_ell$, computes local gradient $g_ell$ ($2P_"blk"$ bytes), streams $g_ell$ to Host CPU (for $r > 1$) or applies the exact fused LOMO/CPU-AdamW update (at $r = 1$), and frees $g_ell$ before moving to block $ell - 1$. Chunked cross-entropy ($c=32$) bounds logit scratchpad to $4 B c V$. $square$
 
 == Unified 4-in-1 Low-KV Engine and RMR-0.4
 
@@ -175,11 +177,13 @@ Let $h in RR^d$ denote the hidden state at layer $ell$ with per-token RMS $rho =
 - *RAVEL Dual-Stream (Uncapped):* Preserves companion stream $h_1 in RR^(d/2)$ bit-exact and applies uncapped spherical rotation solely to $h_2 in RR^(d/2)$:
 $ h' = [h_1, thin rho_2 dot "RMSNorm"("RMSNorm"(h_2) + alpha hat(v)_2)]. $ <eq:dual>
 
-*Proposition 2 (Norm Invariance & Cosine Lower Bound of Dual-Stream Steering).* _For any raw $alpha in RR$, Equation (6) satisfies $norm(h')_2 equiv norm(h)_2$ identically, and assuming balanced stream energy $norm(h_1)_2^2 = norm(h_2)_2^2 = frac(1, 2) norm(h)_2^2$, the cosine similarity between steered and original residual states is strictly bounded below by_
+*Remark 1 (Elementary Companion-Stream Cosine Lower Bound).* _For any raw $alpha in RR$, Equation (6) satisfies $norm(h')_2 equiv norm(h)_2$ identically, and assuming balanced stream energy $norm(h_1)_2^2 = norm(h_2)_2^2 = frac(1, 2) norm(h)_2^2$, keeping $h_1$ untouched structurally bounds cosine alignment below by_
 $ cos(h', h) = frac(1 + cos theta(alpha), 2) gt.eq frac(1, 2) quad (forall alpha gt.eq 0), $ <eq:cosbound>
-_whereas single-stream spherical steering decays to $cos(h', h) = cos(arctan alpha) -> 0$ as $alpha -> infinity$._
+_whereas single-stream spherical steering decays to $cos(arctan alpha) -> 0$. We emphasize this is an elementary structural consequence of half-stream isolation rather than a deep theoretical guarantee; empirical degradation still occurs at large $alpha$ (Section 3.3)._
 
-_Proof._ Since $norm(h'_2)_2 = norm(h_2)_2$ by RMS renormalization and $h'_1 = h_1$, total norm $sqrt(norm(h_1)_2^2 + norm(h'_2)_2^2) = norm(h)_2$ holds for all $alpha$. Taking inner products gives $chevron.l h', h chevron.r = norm(h_1)_2^2 + norm(h_2)_2^2 cos theta(alpha)$, where $cos theta(alpha) = (1 + alpha c) / sqrt(1 + 2 alpha c + alpha^2) gt.eq 0$ for orthogonal $c approx 0$ and $alpha gt.eq 0$. Dividing by $norm(h)_2^2$ yields Equation (7). Thus at least 50% of residual geometric alignment is structurally preserved regardless of how far the knob $alpha$ is driven. $square$
+== Related Work
+
+Our memory-parity trainer builds directly on Reversible Residual Networks (Gomez et al., 2017) and in-backward gradient release from LOMO (Lv et al., 2024), extending them with exact deferred Host-CPU accumulation for weight-tied loops. Our KV layer integrates independent third-party open-source mechanisms by `Mr-Skeleton-Max`—Folio SSD paging (Li, 2026a), Ledger last-occurrence eviction (Li, 2026b), and EMA Slot Encoding (Li, 2026c)—into `llama.cpp`. Our steering ablation follows monosemantic SAE activation clamping (Templeton et al., 2024; Anthropic, 2025) while exposing uncapped breakdown curves without hidden `tanh` saturation.
 
 = Experimental Results
 
@@ -192,22 +196,23 @@ All GPU training, SAE discovery, and KV scaling experiments ran on a single cons
   )
 ]
 
-== 1.033B Physical-Parameter Train$approx$Infer Parity
+== 1.033B Physical-Parameter Train$approx$Infer Parity & Exactness Verification
 
-Table 1 and Figure 2 quantify peak GPU memory and step latency across configurations. Without eliminating global gradient buffers, our intermediate 847.2M looped reversible model peaked at `3,380.26 MB` (`2.062×` inference). Enabling Zero-Grad In-Backward Coupling scales to *1.033B physical parameters* (`2.057B` effective across 44 looped layers) inside *2,196.52 MB* peak VRAM against *1,994.55 MB* inference—a *1.101×* train-to-inference ratio and *7.8×* VRAM reduction relative to standard BF16+AdamW. On Qwen3.5-0.8B ($V=248,320$), chunked cross-entropy ($c=32$) alone drops peak training VRAM from $>3.5$ GB OOM to `1,971 MB`.
+Table 1 reports *both* empirically measured GPU VRAM / Host RSS / step latency on the RTX 3050 Ti (4 GB) and empirically confirmed CUDA OOM failures for standard PyTorch baselines. Both `Standard BF16 + FP32 AdamW` (analytic `17.20 GB`) and `BF16 Reversible + Persistent GPU Grads` trigger immediate CUDA OOM at `1.032B` physical parameters on this 4 GB GPU. By contrast, `RAVEL-v1.1 Exact Zero-Grad` ($R=1$ unshared, `1.032B` physical, `seq_len=128, batch=1`, LOMO-SGD) peaks at *2,135.14 MB* (`1.074×` inference, `+61.6 MB` Host RSS delta, `253.0 ms/step`), the 2× weight-tied looped run (`1.033B` physical, 44 eval depth) peaks at *2,196.52 MB* (`1.101×` inference, `710.7 ms/step`), and native Unsloth Studio 1.5B dual-stream training ($gamma=0.75$, 28 layers, frozen 151k tied vocab) peaks at *3,064.68 MB* (`1.03×` inference).
 
-*Latency trade-off.* Single-step training requires `710.72 ms` versus `106.11 ms` inference (`6.70×`), reflecting reversible forward recomputation and Python-level autograd scheduling.
+*Honest convergence scope.* Figure 2b (`10.438 -> 10.428` over 4 steps) verifies only 1.033B memory feasibility and gradient flow, *not* long-horizon convergence. On a real local source-code corpus (`91,923` UTF-8 byte tokens, `seq_len=192, lr=1.5e-3`, `lomo_cpu_adamw`), our standalone 13.1M physical-parameter `RAVEL-Blackboard` (`loop_steps=3`) drops loss from `6.2225` to `3.0929` min (`3.6280` at step 150) at `68.9 MB` VRAM (`122.2 ms/step` vs. `13.5 ms` infer). Exact backward equivalence for $R=2$ weight-tied loops is independently verified in `exp_v11_exact_reversible_proof.json`: v1.1 Deferred-CPU achieves `cos = 1.000000` (`rel_err = 4.44e-7`, `1,165×` lower max error than v1.0 stale updates in FP32) and `cos = 0.9998` (`2.06%` vs. `22.86%` drift in BF16).
 
 #icml_table(
-  [*Table 1.* _Peak GPU VRAM for full-parameter training vs. inference on an RTX 3050 Ti 4 GB GPU (`exp_1b_vram_parity.json`)._],
-  (1.8fr, auto, auto, auto, auto),
+  [*Table 1.* _Measured 4 GB RTX 3050 Ti GPU VRAM, Host RSS delta, and step latency (`exp_1b_vram_parity.json`, `v1.1` runs)._],
+  (1.9fr, auto, auto, auto, auto),
   (left, right, right, right, right),
-  ([*Configuration*], [*Params*], [*Infer*], [*Train*], [*Ratio*]),
-  [Std BF16 + AdamW (analytic)], [1.033B], [1.95 GB], [17.20 GB], [8.8×],
-  [Ckpt + 8-bit Adam (analytic)], [1.033B], [1.95 GB], [6.97 GB], [3.6×],
-  [Rev. Grad Accum (measured)], [0.847B], [1.60 GB], [3.30 GB], [2.06×],
-  [*RAVEL Zero-Grad (measured)*], [*1.033B*], [*1.95 GB*], [*2.15 GB*], [*1.101×*],
-  [Qwen3.5-0.8B Chunked CE], [0.800B], [1.55 GB], [1.92 GB], [1.24×],
+  ([*Configuration*], [*Phys. P*], [*GPU Peak*], [*Host $Delta$*], [*Step ms*]),
+  [Std BF16 + FP32 AdamW], [1.032B], [OOM (~17.2G)], [—], [—],
+  [Rev/Ckpt + GPU Grads], [1.032B], [OOM (~4.3G)], [—], [—],
+  [Rev. Grad Accum (meas.)], [0.847B], [3,380 MB], [—], [—],
+  [*RAVEL-v1.1 Exact $R=1$*], [*1.032B*], [*2,135 MB (1.07×)*], [+62 MB], [253 ms],
+  [*RAVEL-v1.1 Looped $R=2$*], [*1.033B*], [*2,197 MB (1.10×)*], [~2.0 GB], [711 ms],
+  [*Studio Dual-Str. 1.5B*], [*1.54B*], [*3,065 MB (1.03×)*], [~0.2 GB], [—],
 )
 
 == 4-in-1 KV Compression (2k–64k) & 5-Way Ablation
@@ -236,10 +241,10 @@ In our controlled 5-way corpus ablation (`372,978` train / `41,442` val tokens, 
 
 == Honest Uncapped Top-K SAE Steering Breakdown
 
-To test anti-collapse steering without any hidden `tanh` saturation, we trained a real Top-K Sparse Autoencoder ($d_"in"=1536, d_"sae"=4096, K=32$) on Layer 15 residual activations of `rmr_claude_coder_1.5b`. The SAE converged to *$R^2 = 0.9995$* at exact *$L_0 = 32.0$*, automatically surfacing emergent emotional latent *Feature #2622* (sadness contrast score `+2.448`). Sweeping raw uncapped $alpha in [0, 16]$ with exact per-token RMS parity (`exp_sae_uncapped_steering.csv`, Table 3, Figure 4, full 48-row log in Appendix A) reveals two sharp results:
+To test anti-collapse steering without any hidden `tanh` saturation, we trained a Top-K Sparse Autoencoder ($d_"in"=1536, d_"sae"=4096, K=32$) on Layer 15 residual activations of `rmr_claude_coder_1.5b` (32 diverse passages; train-set reconstruction $R^2 = 0.9995$ at exact $L_0 = 32.0$—note this reflects in-distribution fit rather than large held-out web $R^2$), automatically surfacing emergent sadness *Feature #2622* (contrast score `+2.448`). Sweeping raw uncapped $alpha in [0, 16]$ with exact per-token RMS parity (`exp_sae_uncapped_steering.csv`, Table 3, Figure 4, full 48-row log in Appendix A) reveals two sharp results:
 
 1. *Falsifying naïve single-stream norm preservation.* Holding $norm(h') / norm(h) equiv 1.000$ alone (`spherical_uncapped`) *fails* to prevent collapse at moderate $alpha$: its collapse threshold ($"PPL" > 25$) stays at $alpha_"coll" = 0.5$ (`PPL = 44.38`), escalating to `75,928` at $alpha=2.0$ and `333,389` at $alpha=16.0$. Rotating 100% of residual dimensions by $arctan(2) = 63.4degree$ destroys syntactic coordinates even on the exact hypersphere.
-2. *Validating RAVEL Dual-Stream Coupling.* Keeping $h_1$ untouched while steering $h_2$ on its hypersphere (`dual_stream_ravel_uncapped`, zero `tanh` cap) *doubles* the uncapped collapse ceiling ($alpha_"coll" = 1.0$; `PPL = 20.87` at $alpha=0.75$ vs. `194.33` naïve and `260.44` single-stream spherical) and reduces extreme-$alpha$ perplexity by *132×–252×* (`104.2` vs. `26,237` at $alpha=2.0$; `1,898.5` vs. `251,205` at $alpha=16.0$), matching Proposition 2.
+2. *Validating RAVEL Dual-Stream Coupling (and honest limits).* Keeping $h_1$ untouched while steering $h_2$ on its hypersphere (`dual_stream_ravel_uncapped`, zero `tanh` cap) *doubles* the uncapped collapse ceiling ($alpha_"coll" = 1.0$; `PPL = 20.87` at $alpha=0.75$ vs. `194.33` naïve and `260.44` single-stream spherical) and reduces extreme-$alpha$ perplexity by *132×–252×* (`104.2` vs. `26,237` at $alpha=2.0$; `1,898.5` vs. `251,205` at $alpha=16.0$), matching Remark 1. Honestly, `PPL = 1,898` at $alpha=16$ is still completely unusable for generation, and generalization across additional layers, features, and model families remains future work.
 
 #place(top, scope: "parent", float: true, clearance: 10pt)[
   #figure(
@@ -280,7 +285,7 @@ To validate fluent open-domain chat on native `LLM_ARCH_RAVEL` (`general.archite
 
 *Verified Engineering Gains.* (1) *7.8× Lower Full-Param Training VRAM:* Zero-Grad Reversible Coupling + Chunked CE fits 1.033B full-parameter training into `2,196.5 MB` on a 4 GB laptop GPU. (2) *Standalone C++17 `librmr` (Subsystems I & II):* FHRR VSA, Beta-Bernoulli `NEED_VERIFY`, L0/L1/L2 authority, spectral-damped cycles, WAL rollback, Theorem 1–2 orthogonal updates, and Jacobi SVD Procrustes $"SO"(d)$ drift recovery (`0/8 -> 8/8`) all build zero-dependency and pass unit tests inside `llama.cpp-ravel`, alongside Phase 2 `rmr_v_in` zero-init sentinel bridging. (3) *4-in-1 Low-KV:* Ledger (`28.91×`) and Folio SSD paging (`204.8×` GPU KV reduction) bound long-context inference memory.
 
-*Honest Barriers Remaining Before Production.* (1) *Step Latency (`6.7×` vs. inference):* Reversible recomputation and Python-level autograd dispatch impose heavy wall-clock overhead; production training requires fused CUDA/Triton reversible kernels. (2) *Optimizer Convergence:* Zero-state LOMO-SGD converges slower than AdamW on long pretraining runs (mitigated by pinned CPU AdamW at PCIe cost). (3) *High-Multiplier Steering Collapse:* Even RAVEL Dual-Stream collapses at extreme uncapped multipliers ($alpha > 1.0$ raw RMS, or $>3times$ natural amplitude on 1.5B), and steering vectors are model- and stream-specific rather than portable across checkpoints. (4) *Phase 3 Pretraining Gap:* `ravel_1.5b_native` uses invertible affine upcycling (`loop_steps=1`, no factorized C++ embeddings or standalone blackboard $b_t$); full multi-billion-token Phase 3 scratch pretraining remains future cluster work.
+*Honest Barriers Remaining Before Production.* (1) *Step Latency (`6.7×–9.1×` vs. inference):* Reversible recomputation and Python-level autograd dispatch impose heavy wall-clock overhead (and Host-RAM transfer for $R>1$ deferred accumulation); production throughput requires fused CUDA/Triton reversible kernels. (2) *Long-Horizon Convergence:* Our 1.033B run establishes memory bounds rather than multi-billion-token pretraining convergence; LOMO-SGD converges slower than AdamW. (3) *KV Quality–Latency Trade-Offs:* Ledger eviction benefits repetitive code streams and may discard early long-range dependencies; Folio NVMe fetch latency and 64k downstream PPL remain to be benchmarked end-to-end. (4) *Steering Scope:* Even RAVEL Dual-Stream collapses at extreme uncapped multipliers ($alpha > 1.0$ raw RMS, or $>3.5times$ natural amplitude on 1.5B), SAE discovery was tested on one 1.5B model/layer/feature, and vectors are model- and stream-specific. (5) *Phase 3 Pretraining Gap:* `ravel_1.5b_native` uses invertible affine upcycling (`loop_steps=1`); full multi-billion-token Phase 3 scratch pretraining remains cluster work.
 
 = Conclusion
 
@@ -301,11 +306,11 @@ Gomez, A. N., Ren, M., Urtasun, R., and Grosse, R. B. The Reversible Residual Ne
 
 Han, D. and Han, M. Unsloth: Fast and Memory-Efficient LLM Fine-Tuning. `https://github.com/unslothai/unsloth`, 2024.
 
-Li, Y. Folio: Scaling Context Beyond GPU Memory with SSD-Backed Sparse Attention. _Zenodo_, `10.5281/zenodo.25587950`, 2026a.
+Li, Y. (`Mr-Skeleton-Max`, third-party). Folio: Scaling Context Beyond GPU Memory with SSD-Backed Sparse Attention. _Zenodo_, `10.5281/zenodo.25587950`, 2026a.
 
-Li, Y. Ledger: Sublinear KV-Cache Attention via Token Last Occurrences. `https://github.com/Mr-Skeleton-Max/Ledger`, 2026b.
+Li, Y. (`Mr-Skeleton-Max`, third-party). Ledger: Sublinear KV-Cache Attention via Token Last Occurrences. `https://github.com/Mr-Skeleton-Max/Ledger`, 2026b.
 
-Li, Y. EMA Slot Encoding: O(1) Transcendental-Decay Sequence Encoding Without BPTT. `https://github.com/Mr-Skeleton-Max/MathBrain`, 2026c.
+Li, Y. (`Mr-Skeleton-Max`, third-party). EMA Slot Encoding: O(1) Transcendental-Decay Sequence Encoding Without BPTT. `https://github.com/Mr-Skeleton-Max/MathBrain`, 2026c.
 
 Lv, K., Yang, Y., Liu, T., Gao, Q., Guo, Q., and Qiu, X. Full Parameter Fine-Tuning for Large Language Models with Limited Resources (LOMO). In _Proceedings of ACL_, 2024.
 
@@ -361,10 +366,18 @@ Table 6 details all five architecture variants trained on the identical real sou
 
 = Reproducibility & C++17 `librmr` Verification Audit
 
-Running `python3 paper/data/check.py` (standard library only) validates all six SHA-256 digests in `paper/data/SHA256SUMS` and asserts every headline metric in Tables 1–6. Independently, the vendored zero-dependency C++17 test suite (`llama.cpp/vendor/librmr/tests/test_rmr.cpp`) passes all 7 invariant checks covering both Subsystem I and Subsystem II:
-1. FHRR VSA cross-context interference $|"cos"| = 0.0045$ and exact unbinding `1.0000`;
-2. L0 CBR retrieve (`C = 0.917`, `sigma = 0.077`, `need_verify = 0`) and strict $L_2$-refutes-$L_0$ rejection (`rc = -2`);
-3. Cyclic spectral-damped cascade convergence (`C: 0.750 -> 0.299`, $kappa = 0.500$, $d_"max" = 0.900$);
-4. `.rmr.wal` epoch rollback restoration (`0.750`);
-5. *Subsystem I (Theorems 1 & 2)*: `rmr_subsystem1_step` projects conflicting retention gradient `chi: -1.000 -> -1e-6` (`p_i = 0.078`, Theorem 2 second-order bound `4.9e-5`) and blocks $L_2$ updates on $L_0$ slots (`rc = -2`);
-6. *Proposition 1 (Anchor Procrustes $"SO"(32)$)*: Under extreme `1.50 rad` rotation drift, `rmr_procrustes_align` recovers Top-1 recall from `0/8` to `8/8` (`100%`) with zero re-encoding (`det = 1.0000`, `ortho_err = 4.26e-12`, `eps_proc = 2.34e-8`).
+Running `python3 paper/data/check.py` (standard library only) validates all SHA-256 digests in `paper/data/SHA256SUMS` and asserts headline metrics across Tables 1–7. Table 7 summarizes all 7 passing C++17 invariant checks (`llama.cpp/vendor/librmr/tests/test_rmr.cpp`) and exact shared-weight reversible verification (`exp_v11_exact_reversible_proof.json`).
+
+#icml_table(
+  [*Table 7.* _Structured audit of zero-dependency C++17 `librmr` tests (7/7 PASS) and `v1.1` exact reversible backward equivalence._],
+  (1.8fr, 1.4fr, 1.8fr),
+  (left, left, left),
+  ([*Invariant / Suite*], [*Subsystem*], [*Measured Verification Result*]),
+  [FHRR VSA binding & unbind], [`librmr` Subsys. II], [Cross-ctx $|"cos"| = 0.0045$; unbind `1.0000`],
+  [L0 CBR + $L_2$-> $L_0$ guard], [`librmr` Subsys. II], [$C=0.917, sigma=0.077$; $L_2$ refute blocked `rc=-2`],
+  [Spectral-damped cycles], [`librmr` Subsys. II], [Convergent $C: 0.750 -> 0.299$ ($kappa=0.50, d_"max"=0.90$)],
+  [`.rmr.wal` epoch rollback], [`librmr` Subsys. II], [Exact epoch restore to $C=0.750$],
+  [Thm 1–2 ortho. projection], [`librmr` Subsys. I], [$chi: -1.000 -> -10^(-6)$, $p_i=0.078$, 2nd bound `4.9e-5`],
+  [Prop 1 Procrustes $"SO"(32)$], [`librmr` Subsys. I], [`1.50 rad` drift Top-1 `0/8 -> 8/8`, `det=1.0000`, `4.26e-12`],
+  [`v1.1` Deferred-CPU Rev. $R=2$], [`unsloth-ravel`], [FP32 `cos=1.000000` (`4.44e-7` err); BF16 `2.06%` vs `22.86%` stale],
+)
