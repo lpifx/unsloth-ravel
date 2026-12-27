@@ -1,15 +1,18 @@
 """Unsloth Studio Mod: RAVEL-Blackboard + RMR-0.4 + Ledger/Folio KV + 4GB Train≈Infer Parity Router.
 
-Exposes:
-- GET  /api/ravel/status          : Live GPU/VRAM, Ledger Triton, Folio SSD, librmr, modded llama-server telemetry
-- POST /api/ravel/train/start     : Start 4-stage RAVEL-Blackboard (35m / 1b_effective / 1b_physical) with 4GB VRAM parity
-- GET  /api/ravel/train/status    : Poll background training job progress & Train≈Infer VRAM parity report
-- POST /api/ravel/rmr/retrieve    : Direct FHRR VSA + 2-Hop + Beta-Bernoulli NEED_VERIFY query on librmr
+Clean, modern 3-tab Studio Web App (`GET /ravel`) + zero-hardcoding experimental APIs:
+- POST /api/ravel/steer_chat      : Multi-turn live chat with C++ `/v1/ravel/steer` (dual_stream_uncapped / spherical_uncapped / naive_linear)
+- POST /api/ravel/probe_extract   : Live online custom contrastive concept probe extractor (zero pre-baked JSON required)
+- GET  /api/ravel/status          : Hardware, VRAM, Ledger Triton, Folio SSD, librmr, modded llama-server telemetry
+- POST /api/ravel/train/start     : 4-stage RAVEL-Blackboard training with 4GB Train≈Infer VRAM parity
+- GET  /api/ravel/train/status    : Poll background training jobs
+- POST /api/ravel/rmr/retrieve    : FHRR VSA + 2-Hop + Beta-Bernoulli NEED_VERIFY query on librmr
 - POST /api/ravel/rmr/feedback    : Commit L0/L1/L2 CBR case, spectral-damped cascade correction, or WAL rollback
-- POST /api/ravel/verify/code     : Run L0 Symbolic Verifier (Python AST/unit-test + SymPy + Claude warmth) & auto-store L0 CBR
-- GET  /ravel                     : Interactive RAVEL-Blackboard + RMR-0.4 Studio Control Panel UI
+- POST /api/ravel/verify/code     : L0 Symbolic Verifier (Python AST/unit-test + SymPy) & auto-store L0 CBR
 """
 
+import gc
+import json
 import os
 import sys
 import threading
@@ -71,7 +74,7 @@ class RmrRetrieveRequest(BaseModel):
 
 
 class RmrFeedbackRequest(BaseModel):
-    action: str = "store_cbr"  # store_cbr | correct | rollback
+    action: str = "store_cbr"
     authority: str = "L0"
     error_signature: str = ""
     root_cause: str = ""
@@ -92,14 +95,20 @@ class CodeVerifyRequest(BaseModel):
     auto_commit_l0: bool = True
 
 
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
 class LiveSteerChatRequest(BaseModel):
-    prompt: str
-    model_profile: str = "coder_1.5b"  # "coder_1.5b" (:8081) | "native_ravel" (:8080)
-    feature: str = "joy_warmth"        # preset | custom:<name>
+    prompt: str = ""
+    messages: Optional[List[ChatMessage]] = None
+    model_profile: str = "native_ravel_1.5b"  # "native_ravel_1.5b" (:8080) | "coder_1.5b" (:8081)
+    feature: str = "none"                     # none | joy_warmth | melancholic_sad | anxious_desperate | calm_focused | curious_playful | custom:<name>
     strength: float = 0.0
-    mode: str = "dual_stream_uncapped" # "dual_stream_uncapped" | "spherical_uncapped" | "naive_linear" | "spherical_bounded"
+    mode: str = "dual_stream_uncapped"        # dual_stream_uncapped | spherical_uncapped | naive_linear | spherical_bounded
     max_angle_tan: float = 0.80
-    max_tokens: int = 160
+    max_tokens: int = 240
     temperature: float = 0.35
     layer_idx: Optional[int] = None
     layer_end: Optional[int] = None
@@ -112,28 +121,38 @@ class CustomProbeRequest(BaseModel):
     layer_idx: int = Field(default=15, ge=1, le=27)
 
 
-_NATIVE_STEER_FILE = Path(os.environ.get("RAVEL_NATIVE_STEER_FILE", "/media/data/RMR-newAI/runs/native_ravel_chat/steering_vectors.json"))
-_EMOTION_15B_FILE = Path(os.environ.get("RAVEL_EMOTION_15B_FILE", "/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/emotion_vectors.json"))
-_HF_PROBE_MODEL_DIR = Path(os.environ.get("RAVEL_PROBE_HF_MODEL", "/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/merged_fp16"))
+_EMOTION_15B_FILE = Path(
+    os.environ.get(
+        "RAVEL_EMOTION_15B_FILE",
+        "/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/emotion_vectors.json",
+    )
+)
+_HF_PROBE_MODEL_DIR = Path(
+    os.environ.get(
+        "RAVEL_PROBE_HF_MODEL",
+        "/media/data/RMR-newAI/runs/native_ravel_1.5b/merged_fp16",
+    )
+)
+_HF_PROBE_FALLBACK_DIR = Path("/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/merged_fp16")
 _custom_probes: Dict[str, Dict[str, Any]] = {}
 
 
 @router.post("/probe_extract")
 async def ravel_probe_extract(req: CustomProbeRequest) -> Dict[str, Any]:
-    """Online zero-hardcoding contrastive probe extractor: pass any positive & negative texts and
-    extract a live unit-norm concept vector + KVM r_opt + layer RMS on demand."""
+    """Online zero-hardcoding contrastive probe extractor."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     if not req.positive_texts or not req.negative_texts:
         return {"ok": False, "error": "positive_texts and negative_texts must both be non-empty"}
-    if not _HF_PROBE_MODEL_DIR.exists():
-        return {"ok": False, "error": f"Probe HF model directory not found: {_HF_PROBE_MODEL_DIR}"}
+    model_dir = _HF_PROBE_MODEL_DIR if _HF_PROBE_MODEL_DIR.exists() else _HF_PROBE_FALLBACK_DIR
+    if not model_dir.exists():
+        return {"ok": False, "error": f"Probe HF model directory not found: {model_dir}"}
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tok = AutoTokenizer.from_pretrained(str(_HF_PROBE_MODEL_DIR), trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     mdl = AutoModelForCausalLM.from_pretrained(
-        str(_HF_PROBE_MODEL_DIR),
+        str(model_dir),
         dtype=torch.float16 if device == "cuda" else torch.float32,
         device_map=device,
         trust_remote_code=True,
@@ -177,61 +196,63 @@ async def ravel_probe_extract(req: CustomProbeRequest) -> Dict[str, Any]:
         }
     finally:
         del mdl
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
 
 @router.post("/steer_chat")
 async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
-    """Sets live C++ Spherical Norm-Preserving (or Naive Linear comparison) Emotion/Feature Vector
-    via llama-server `/v1/ravel/steer` (ZERO system-prompt change, ZERO weight change!) and generates a reply."""
-    import json
+    """Multi-turn chat with live C++ `/v1/ravel/steer` injection (ZERO prompt trick, ZERO weight edit)."""
     import httpx
 
-    is_native = (req.model_profile == "native_ravel")
+    is_native = req.model_profile in ("native_ravel_1.5b", "native_ravel")
     llama_url = "http://127.0.0.1:8080" if is_native else "http://127.0.0.1:8081"
 
     vec: List[float] = []
     r_opt = 0.96
-    default_layer = 6 if is_native else 15
+    default_layer = 15
     naive_layer_rms = 1.06
+    active_strength = 0.0 if req.feature == "none" else req.strength
 
-    if req.feature in _custom_probes:
-        cp = _custom_probes[req.feature]
-        vec = cp["vector"]
-        r_opt = float(cp["r_opt"])
-        default_layer = int(cp["layer_idx"])
-        naive_layer_rms = float(cp["layer_rms"])
-    elif is_native and _NATIVE_STEER_FILE.exists():
-        vdata = json.loads(_NATIVE_STEER_FILE.read_text(encoding="utf-8"))
-        key = req.feature if req.feature in vdata else ("strict_coding" if "calm" in req.feature else "claude_warmth")
-        vec = vdata.get(key, [])
-        naive_layer_rms = 1.0
-    elif (not is_native) and _EMOTION_15B_FILE.exists():
-        edata = json.loads(_EMOTION_15B_FILE.read_text(encoding="utf-8"))
-        default_layer = int(edata.get("layer_idx", 15))
-        target_layer_key = str(req.layer_idx if req.layer_idx is not None else default_layer)
-        by_layer = edata.get("vectors_by_layer", {})
-        vecs = by_layer.get(target_layer_key, edata.get("vectors", {}))
-        key = req.feature if req.feature in vecs else "joy_warmth"
-        vec = vecs.get(key, [])
-        ropt_by_layer = edata.get("r_opt_by_layer", {})
-        ropt_map = ropt_by_layer.get(target_layer_key, edata.get("r_opt", {}))
-        r_opt = float(ropt_map.get(key, 0.96))
-        naive_layer_rms = float(edata.get("layer_rms", {}).get(target_layer_key, 1.06))
+    if abs(active_strength) > 1e-6:
+        if req.feature in _custom_probes:
+            cp = _custom_probes[req.feature]
+            vec = cp["vector"]
+            r_opt = float(cp["r_opt"])
+            default_layer = int(cp["layer_idx"])
+            naive_layer_rms = float(cp["layer_rms"])
+        elif _EMOTION_15B_FILE.exists():
+            edata = json.loads(_EMOTION_15B_FILE.read_text(encoding="utf-8"))
+            default_layer = int(edata.get("layer_idx", 15))
+            target_layer_key = str(req.layer_idx if req.layer_idx is not None else default_layer)
+            by_layer = edata.get("vectors_by_layer", {})
+            vecs = by_layer.get(target_layer_key, edata.get("vectors", {}))
+            key = req.feature if req.feature in vecs else "joy_warmth"
+            vec = vecs.get(key, [])
+            ropt_by_layer = edata.get("r_opt_by_layer", {})
+            ropt_map = ropt_by_layer.get(target_layer_key, edata.get("r_opt", {}))
+            r_opt = float(ropt_map.get(key, 0.96))
+            naive_layer_rms = float(edata.get("layer_rms", {}).get(target_layer_key, 1.06))
 
     target_layer = req.layer_idx if req.layer_idx is not None else default_layer
     target_layer_end = req.layer_end if req.layer_end is not None else target_layer
-    eff_max_angle = 0.35 if is_native else req.max_angle_tan
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    msg_list: List[Dict[str, str]] = []
+    if req.messages:
+        msg_list = [{"role": m.role, "content": m.content} for m in req.messages]
+    if req.prompt:
+        if not msg_list or msg_list[-1]["content"] != req.prompt:
+            msg_list.append({"role": "user", "content": req.prompt})
+
+    async with httpx.AsyncClient(timeout=90.0) as client:
         steer_resp = await client.post(
             f"{llama_url}/v1/ravel/steer",
             json={
-                "vector": vec if abs(req.strength) > 1e-6 else [],
-                "strength": req.strength,
+                "vector": vec if abs(active_strength) > 1e-6 else [],
+                "strength": active_strength,
                 "mode": req.mode,
-                "max_angle_tan": eff_max_angle,
+                "max_angle_tan": req.max_angle_tan,
                 "r_opt": r_opt,
                 "naive_layer_rms": naive_layer_rms,
                 "layer_start": target_layer,
@@ -240,35 +261,19 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
         )
         steer_json = steer_resp.json()
 
-        if is_native:
-            full_prompt = f"User: {req.prompt}\nAssistant:"
-            gen_resp = await client.post(
-                f"{llama_url}/completion",
-                json={
-                    "prompt": full_prompt,
-                    "n_predict": req.max_tokens,
-                    "temperature": req.temperature,
-                    "stop": ["<|endoftext|>", "\nUser:"],
-                },
-            )
-            gdata = gen_resp.json()
-            reply = gdata.get("content", "")
-            timings = gdata.get("timings", {})
-        else:
-            # Pure zero-prompt-trick chat: ONLY user message, ZERO emotion hint in text!
-            gen_resp = await client.post(
-                f"{llama_url}/v1/chat/completions",
-                json={
-                    "model": "rmr-coder-1.5b",
-                    "messages": [{"role": "user", "content": req.prompt}],
-                    "max_tokens": req.max_tokens,
-                    "temperature": req.temperature,
-                    "rmr_inject": False,
-                },
-            )
-            gdata = gen_resp.json()
-            reply = gdata.get("choices", [{}])[0].get("message", {}).get("content", "")
-            timings = gdata.get("timings", {})
+        gen_resp = await client.post(
+            f"{llama_url}/v1/chat/completions",
+            json={
+                "model": "ravel-1.5b" if is_native else "rmr-coder-1.5b",
+                "messages": msg_list,
+                "max_tokens": req.max_tokens,
+                "temperature": req.temperature,
+                "rmr_inject": False,
+            },
+        )
+        gdata = gen_resp.json()
+        reply = gdata.get("choices", [{}])[0].get("message", {}).get("content", "")
+        timings = gdata.get("timings", {})
 
     return {
         "ok": True,
@@ -282,6 +287,7 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
 
 @router.get("/status")
 async def ravel_status() -> Dict[str, Any]:
+    import httpx
     import torch
     from unsloth.ravel import HAS_LEDGER_TRITON, measure_vram_mb
 
@@ -293,20 +299,30 @@ async def ravel_status() -> Dict[str, Any]:
     except Exception as exc:
         rmr_stats = {"error": str(exc)}
 
+    srv8080, srv8081 = False, False
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as c:
+            srv8080 = (await c.get("http://127.0.0.1:8080/health")).status_code == 200
+    except Exception:
+        pass
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as c:
+            srv8081 = (await c.get("http://127.0.0.1:8081/health")).status_code == 200
+    except Exception:
+        pass
+
     return {
-        "engine": "RAVEL-Blackboard + RMR-0.4 v0.6 + EMA-Slot + Ledger + Folio",
+        "engine": "RAVEL-Blackboard + RMR-0.4 + EMA-Slot + Ledger + Folio",
         "cuda_available": torch.cuda.is_available(),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
         "vram": measure_vram_mb(),
+        "servers": {"native_ravel_8080": srv8080, "coder_15b_8081": srv8081},
         "ema_slot_encoding_enabled": True,
         "ledger_triton_split_horizon": HAS_LEDGER_TRITON,
         "folio_ssd_archive_enabled": True,
         "librmr_ready": rmr_ready,
         "rmr_stats": rmr_stats,
-        "modded_llama_server": {
-            "path": str(_MODDED_LLAMA_SERVER),
-            "exists": _MODDED_LLAMA_SERVER.is_file(),
-        },
+        "modded_llama_server": {"path": str(_MODDED_LLAMA_SERVER), "exists": _MODDED_LLAMA_SERVER.is_file()},
         "active_jobs": len([j for j in _train_jobs.values() if j.get("status") == "running"]),
     }
 
@@ -422,141 +438,678 @@ _DASHBOARD_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>Unsloth Studio × RAVEL-Blackboard / 情绪特征向量旋钮 / RMR-0.4</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RAVEL Studio · 双流可逆架构对话与情绪实验室</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background:#0d1117; color:#e6edf3; margin:0; padding:24px; }
-  .wrap { max-width:1120px; margin:0 auto; }
-  h1 { margin:0 0 8px; font-size:24px; color:#79c0ff; }
-  .sub { color:#8b949e; margin-bottom:20px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
-  .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:16px; }
-  .card h2 { margin:0 0 12px; font-size:16px; color:#d2a8ff; }
-  button { background:#238636; color:#fff; border:none; border-radius:6px; padding:8px 14px; cursor:pointer; font-weight:600; margin-right:8px; }
-  button:hover { background:#2ea043; }
-  button.sec { background:#1f6feb; }
-  button.sec:hover { background:#388bfd; }
-  input, select, textarea { width:100%; box-sizing:border-box; background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:8px; margin:6px 0 10px; font-family:monospace; }
-  pre { background:#0d1117; border:1px solid #30363d; border-radius:6px; padding:12px; overflow:auto; max-height:320px; font-size:13px; line-height:1.5; white-space:pre-wrap; }
-  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
-  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#23863633; color:#3fb950; }
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #18202c;
+    --border: #263142;
+    --text: #e8eef7;
+    --muted: #8c9bb0;
+    --accent: #14b8a6;
+    --accent-dim: rgba(20, 184, 166, 0.14);
+    --blue: #3b82f6;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Top bar */
+  .topbar {
+    height: 58px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: 0.2px; }
+  .logo-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+  .tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .tab-btn {
+    background: transparent; color: var(--muted); border: none; padding: 7px 14px; border-radius: 7px;
+    font-size: 13.5px; font-weight: 600; cursor: pointer; transition: all 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { background: var(--panel-2); color: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
+  .model-bar { display: flex; align-items: center; gap: 10px; }
+  .model-select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; padding: 7px 12px; font-size: 13px; font-weight: 500; outline: none;
+  }
+  .status-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--accent-dim); color: #5eead4; white-space: nowrap; }
+
+  /* Tab views */
+  .view { display: none; flex: 1; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* TAB 1: Chat + Clean Steering Sidebar */
+  .chat-main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .chat-scroll { flex: 1; overflow-y: auto; padding: 24px 28px; display: flex; flex-direction: column; gap: 16px; }
+  .welcome {
+    margin: auto; max-width: 600px; text-align: center; padding: 24px;
+  }
+  .welcome h2 { margin: 0 0 8px; font-size: 24px; font-weight: 700; }
+  .welcome p { margin: 0 0 22px; color: var(--muted); font-size: 14.5px; line-height: 1.6; }
+  .starters { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .starter {
+    text-align: left; background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    padding: 12px 14px; border-radius: 12px; cursor: pointer; font-size: 13.5px; line-height: 1.45; transition: all 0.15s;
+  }
+  .starter:hover { border-color: var(--accent); background: var(--panel-2); transform: translateY(-1px); }
+
+  .msg-row { display: flex; flex-direction: column; max-width: 820px; width: 100%; margin: 0 auto; }
+  .msg-row.user { align-items: flex-end; }
+  .msg-row.assistant { align-items: flex-start; }
+  .bubble {
+    padding: 12px 16px; border-radius: 16px; font-size: 14.5px; line-height: 1.68; white-space: pre-wrap; word-break: break-word;
+    max-width: 86%;
+  }
+  .msg-row.user .bubble { background: #1d4ed8; color: #fff; border-bottom-right-radius: 4px; }
+  .msg-row.assistant .bubble { background: var(--panel); border: 1px solid var(--border); color: var(--text); border-bottom-left-radius: 4px; }
+  .msg-meta { font-size: 11.5px; color: var(--muted); margin-top: 5px; display: flex; gap: 8px; align-items: center; }
+
+  .compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; width: 100%; max-width: 920px; margin: 4px auto; }
+  .compare-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .compare-card h4 { margin: 0 0 8px; font-size: 13px; color: #5eead4; display: flex; justify-content: space-between; }
+  .compare-card .body { font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; color: var(--text); }
+
+  .composer-wrap {
+    padding: 14px 24px 18px; background: linear-gradient(180deg, rgba(11,15,20,0), var(--bg) 35%);
+  }
+  .composer {
+    max-width: 820px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 10px 12px;
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  .composer textarea {
+    flex: 1; background: transparent; border: none; color: var(--text); font-size: 14.5px; resize: none;
+    outline: none; max-height: 140px; line-height: 1.5; font-family: inherit; padding: 4px 6px;
+  }
+  .send-btn {
+    background: var(--accent); color: #052e2b; border: none; border-radius: 10px; padding: 9px 18px;
+    font-weight: 700; font-size: 14px; cursor: pointer; transition: opacity 0.15s;
+  }
+  .send-btn:hover { opacity: 0.9; }
+  .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .ghost-btn {
+    background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 12px; font-size: 12.5px; cursor: pointer;
+  }
+  .ghost-btn:hover { color: var(--text); border-color: var(--muted); }
+
+  /* Right Knob Sidebar */
+  .sidebar {
+    width: 340px; flex-shrink: 0; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 18px 18px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px;
+  }
+  .side-section h3 { margin: 0 0 6px; font-size: 13.5px; color: #cbd5e1; font-weight: 700; }
+  .side-hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; }
+  .mood-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .mood-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px;
+    cursor: pointer; text-align: left; color: var(--text); font-size: 13px; font-weight: 500; transition: all 0.15s;
+  }
+  .mood-card:hover { border-color: #4b5d78; }
+  .mood-card.active { border-color: var(--accent); background: var(--accent-dim); color: #99f6e4; font-weight: 700; }
+
+  .slider-box { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+  .slider-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; }
+  .alpha-val { font-family: monospace; font-size: 15px; font-weight: 700; color: #5eead4; }
+  input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .zone-bar { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+
+  .mode-group { display: flex; flex-direction: column; gap: 6px; }
+  .mode-opt {
+    display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border); cursor: pointer; font-size: 12.5px;
+  }
+  .mode-opt.active { border-color: var(--accent); background: var(--accent-dim); }
+  .mode-opt b { display: block; font-size: 13px; margin-bottom: 2px; }
+  .mode-opt span { color: var(--muted); font-size: 11.5px; }
+
+  .primary-action {
+    width: 100%; background: var(--blue); color: #fff; border: none; border-radius: 11px; padding: 11px 14px;
+    font-size: 13.5px; font-weight: 700; cursor: pointer; transition: opacity 0.15s;
+  }
+  .primary-action:hover { opacity: 0.92; }
+
+  /* TAB 2 & TAB 3 clean centered pages */
+  .page-scroll { flex: 1; overflow-y: auto; padding: 24px; }
+  .container { max-width: 1040px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+  .card.full { grid-column: 1 / -1; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; color: #f1f5f9; }
+  .card p.desc { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+  .field-label { display: block; font-size: 12.5px; color: var(--muted); margin: 8px 0 4px; }
+  .input, .textarea, .select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 11px; font-size: 13.5px; font-family: inherit; outline: none;
+  }
+  .textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+  .input:focus, .textarea:focus { border-color: var(--accent); }
+  pre.out {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    font-size: 12.5px; line-height: 1.55; max-height: 360px; overflow: auto; white-space: pre-wrap; margin: 12px 0 0;
+  }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .btn {
+    background: var(--accent); color: #052e2b; border: none; border-radius: 9px; padding: 9px 16px;
+    font-size: 13.5px; font-weight: 700; cursor: pointer;
+  }
+  .btn.blue { background: var(--blue); color: #fff; }
+  .btn.danger { background: #dc2626; color: #fff; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>RAVEL-Blackboard × 情绪特征向量旋钮 × RMR-0.4 Studio</h1>
-  <div class="sub">无微调 · 无改权重 · 无改提示词 · C++ 底层超球面保范情绪向量钳制（拉满 ±10 也不崩坏）</div>
-  <div class="grid">
-    <div class="card" style="grid-column: 1 / -1;">
-      <h2>0. 实时情绪特征向量旋钮聊天（Anthropic Emotion Concepts × RAVEL 超球面保范）</h2>
-      <div class="row">
-        <label>模型选择：
-          <select id="modelProfile" style="width:auto; display:inline;">
-            <option value="coder_1.5b">RMR-Coder 1.5B 满血版 (port 8081 · 推荐测情绪旋钮)</option>
-            <option value="native_ravel">原生新架构 LLM_ARCH_RAVEL 12层可逆循环 (port 8080 · 1900 t/s)</option>
-          </select>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo-dot"></span>
+    <span>RAVEL Studio</span>
+  </div>
+
+  <nav class="tabs">
+    <button class="tab-btn active" onclick="switchTab('chat', this)">💬 对话与情绪旋钮</button>
+    <button class="tab-btn" onclick="switchTab('lab', this)">🧪 防崩坏实验 & 自定义探针</button>
+    <button class="tab-btn" onclick="switchTab('engine', this)">⚙️ 4GB 训练与 RMR 记忆</button>
+  </nav>
+
+  <div class="model-bar">
+    <select id="modelProfile" class="model-select">
+      <option value="native_ravel_1.5b">原生新架构 RAVEL-1.5B（双流可逆 · port 8080）</option>
+      <option value="coder_1.5b">RMR-Coder 1.5B 对照版（port 8081）</option>
+    </select>
+    <span id="statusPill" class="status-pill">检查引擎中...</span>
+  </div>
+</header>
+
+<!-- ==================== TAB 1: CLEAN CHAT + STEERING KNOB ==================== -->
+<section id="tab-chat" class="view active">
+  <div class="chat-main">
+    <div id="chatScroll" class="chat-scroll">
+      <div id="welcomeBox" class="welcome">
+        <h2>你好，直接开始聊天吧 👋</h2>
+        <p>
+          左侧是正常多轮对话；右侧可以<b>不改提示词、不改权重</b>，直接通过 C++ 底层双流特征向量调节 AI 的心情与风格。
+          点下面任意一句话，或者直接输入你的问题：
+        </p>
+        <div class="starters">
+          <button class="starter" onclick="quickAsk('今天过得怎么样？跟我聊聊吧。')">💬 今天过得怎么样？跟我聊聊吧。</button>
+          <button class="starter" onclick="quickAsk('帮我写一个 Python 快速排序函数，带类型注解。')">💻 帮我写一个 Python 快速排序函数</button>
+          <button class="starter" onclick="quickAsk('我今天写代码卡了好久，有点累，能安慰我一下吗？')">❤️ 我今天写代码很累，安慰我一下</button>
+          <button class="starter" onclick="quickAsk('用通俗的话解释一下什么是 KV Cache？')">🧠 通俗解释什么是 KV Cache</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <button class="ghost-btn" onclick="clearChat()" title="清空当前多轮对话">清空</button>
+        <textarea id="chatInput" rows="1" placeholder="输入任何问题（Enter 发送，Shift+Enter 换行）..." onkeydown="handleKey(event)"></textarea>
+        <button id="sendBtn" class="send-btn" onclick="sendChat()">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <aside class="sidebar">
+    <div class="side-section">
+      <h3>1. 选择情绪 / 特征方向</h3>
+      <div class="side-hint">零提示词修改：直接干预中间层激活向量</div>
+      <div id="moodGrid" class="mood-grid">
+        <button class="mood-card active" data-feat="none" onclick="pickMood(this)">😐 自然基线</button>
+        <button class="mood-card" data-feat="joy_warmth" onclick="pickMood(this)">😊 开心温暖</button>
+        <button class="mood-card" data-feat="melancholic_sad" onclick="pickMood(this)">😢 低落抑郁</button>
+        <button class="mood-card" data-feat="anxious_desperate" onclick="pickMood(this)">😰 焦虑紧迫</button>
+        <button class="mood-card" data-feat="calm_focused" onclick="pickMood(this)">🧊 冷静理性</button>
+        <button class="mood-card" data-feat="curious_playful" onclick="pickMood(this)">✨ 好奇活泼</button>
+      </div>
+    </div>
+
+    <div class="side-section">
+      <h3>2. 调节原始强度 α（无隐藏 tanh）</h3>
+      <div class="slider-box">
+        <div class="slider-head">
+          <span>当前强度</span>
+          <span id="alphaDisplay" class="alpha-val">0.0</span>
+        </div>
+        <input id="alphaSlider" type="range" min="0" max="8" step="0.25" value="0.0" oninput="onAlphaChange(this.value)" />
+        <div id="zoneHint" class="zone-bar">当前：0.0（完全无干预，原生自然输出）</div>
+      </div>
+    </div>
+
+    <div class="side-section">
+      <h3>3. 注入几何模式</h3>
+      <div class="mode-group">
+        <label class="mode-opt active" onclick="pickMode('dual_stream_uncapped', this)">
+          <input type="radio" name="steerMode" value="dual_stream_uncapped" checked style="margin-top:3px;" />
+          <div><b>🛡️ RAVEL 双流无截断（推荐）</b><span>保留伴生流 h₁ 不变，仅在 h₂ 上保范旋转，抗崩坏最强</span></div>
         </label>
-        <label>情绪/心情特征向量：
-          <select id="steerFeature" style="width:auto; display:inline;">
-            <option value="joy_warmth">😊 开心 / 温暖共情 (joy_warmth)</option>
-            <option value="melancholic_sad">😢 低落 / 抑郁脆弱 (melancholic_sad)</option>
-            <option value="anxious_desperate">😰 焦虑 / 紧迫慌张 (anxious_desperate)</option>
-            <option value="calm_focused">🧊 冷静 / 理性克制 (calm_focused)</option>
-            <option value="curious_playful">✨ 好奇 / 活泼灵动 (curious_playful)</option>
-          </select>
+        <label class="mode-opt" onclick="pickMode('naive_linear', this)">
+          <input type="radio" name="steerMode" value="naive_linear" style="margin-top:3px;" />
+          <div><b>💥 传统 Naive 线性直接相加</b><span>对照组：h' = h + αv，拉高到 α≥2 会迅速崩坏</span></div>
         </label>
-        <label>注入算法模式（零隐藏截断）：
-          <select id="steerMode" style="width:auto; display:inline;">
-            <option value="dual_stream_uncapped">🛡️ RAVEL Dual-Stream（无 tanh，保留 h₁ 伴生流，132× 低 PPL）</option>
-            <option value="spherical_uncapped">🌐 Uncapped Spherical（无 tanh，单流纯几何保范）</option>
-            <option value="naive_linear">💥 Naive Linear（原始线性叠加 h+αv）</option>
-            <option value="spherical_bounded">🔒 Opt-in Spherical + tanh 限幅包络</option>
-          </select>
-        </label>
-        <label>注入层 L：
-          <input id="steerLayer" type="number" min="1" max="27" value="15" style="width:64px; display:inline;" />
-        </label>
-        <label>原始倍数 α = <b id="sVal" style="color:#79c0ff;">0.0</b>：
-          <input id="steerStrength" type="range" min="-16" max="16" step="0.5" value="0.0" style="width:180px; vertical-align:middle;" oninput="document.getElementById('sVal').textContent=this.value" />
+        <label class="mode-opt" onclick="pickMode('spherical_uncapped', this)">
+          <input type="radio" name="steerMode" value="spherical_uncapped" style="margin-top:3px;" />
+          <div><b>🌐 单流无截断球面保范</b><span>对照组：保持 ||h'||=||h||，但全维旋转大 α 仍会崩</span></div>
         </label>
       </div>
-      <input id="chatInput" value="今天过得怎么样？跟我聊聊吧。" placeholder="输入同一句话，不改任何提示词，只转情绪旋钮看变化..." />
-      <div class="row">
-        <button onclick="sendSteerChat()">发送（实时 C++ 情绪向量注入）</button>
-        <button class="sec" onclick="compareEmotions()">一键对比同句话：无干预 vs 开心 vs 抑郁 vs 焦虑</button>
-        <button style="background:#b62324;" onclick="compareCollapse()">🔥 公平无截断对比 (α=1.0/4.0)：Naive线性 vs 单流球面 vs RAVEL双流</button>
+    </div>
+
+    <div class="side-section">
+      <button class="primary-action" onclick="runMoodComparison()">⚡ 同句话一键对比四种心情</button>
+    </div>
+
+    <details style="font-size:12.5px; color:var(--muted);">
+      <summary style="cursor:pointer;">高级实验参数（层号 / 温度）</summary>
+      <div style="margin-top:8px; display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <div>
+          <span class="field-label">注入层 L</span>
+          <input id="steerLayer" class="input" type="number" min="1" max="27" value="15" />
+        </div>
+        <div>
+          <span class="field-label">采样温度</span>
+          <input id="chatTemp" class="input" type="number" min="0" max="1.2" step="0.05" value="0.35" />
+        </div>
       </div>
-      <details style="margin:8px 0; border:1px solid #30363d; border-radius:6px; padding:8px;">
-        <summary style="cursor:pointer; color:#79c0ff; font-weight:600;">🧪 在线自定义概念探针（零硬编码：现场输入正/负对比文本动态抽取向量）</summary>
-        <input id="probeName" value="poetic_ancient" placeholder="自定义概念名，如 poetic_ancient / sarcastic" />
-        <textarea id="probePos" rows="2" placeholder="正向示例（每行一句）">清风徐来，水波不兴，举酒属客，诵明月之诗。
-长风破浪会有时，直挂云帆济沧海。</textarea>
-        <textarea id="probeNeg" rows="2" placeholder="负向/中性基线示例（每行一句）">今天天气不错，我们按计划推进这个任务。
-收到，下面我用常规方式说明具体步骤。</textarea>
-        <button class="sec" onclick="extractCustomProbe()">现场抽取特征向量并载入下拉框</button>
-        <span id="probeStatus" style="font-size:12px; color:#8b949e;"></span>
-      </details>
-      <pre id="chatOut">点击上方按钮开始实时体验（纯中间层特征向量钳制，不改提示词、不改权重）...</pre>
-    </div>
+    </details>
+  </aside>
+</section>
 
-    <div class="card">
-      <h2>1. 硬件与引擎遥测</h2>
-      <button onclick="refreshStatus()">刷新状态</button>
-      <pre id="statusOut">Loading...</pre>
-    </div>
+<!-- ==================== TAB 2: ANTI-COLLAPSE LAB & CUSTOM PROBE ==================== -->
+<section id="tab-lab" class="view">
+  <div class="page-scroll">
+    <div class="container">
+      <div class="card full">
+        <h3>🔥 公平无截断防崩坏对照（Naive 线性 vs 单流球面 vs RAVEL 双流）</h3>
+        <p class="desc">同一模型、同一层、同一特征向量、完全无 tanh 人为限流，直观对比在原始高倍数 α 下的崩坏临界点。</p>
+        <div style="display:grid; grid-template-columns:2fr 1fr 1fr; gap:10px;">
+          <div>
+            <span class="field-label">测试提示词</span>
+            <input id="labPrompt" class="input" value="今天过得怎么样？跟我聊聊吧。" />
+          </div>
+          <div>
+            <span class="field-label">测试特征</span>
+            <select id="labFeature" class="select">
+              <option value="melancholic_sad">😢 低落抑郁 (melancholic_sad)</option>
+              <option value="joy_warmth">😊 开心温暖 (joy_warmth)</option>
+              <option value="anxious_desperate">😰 焦虑紧迫 (anxious_desperate)</option>
+              <option value="calm_focused">🧊 冷静理性 (calm_focused)</option>
+            </select>
+          </div>
+          <div>
+            <span class="field-label">原始倍数 α</span>
+            <input id="labAlpha" class="input" type="number" step="0.5" value="2.0" />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn danger" onclick="runCollapseLab()">开始三路公平压测</button>
+        </div>
+        <pre id="labOut" class="out">点击上方按钮，立刻在同一原始倍数 α 下对比三种注入几何的真实输出...</pre>
+      </div>
 
-    <div class="card">
-      <h2>2. 4GB Train≈Infer 四阶段训练</h2>
-      <label>预设模型</label>
-      <select id="preset">
-        <option value="1b_effective">1B Effective Looped RAVEL (~260M 物理 × 4 轮)</option>
-        <option value="1b_physical">1B Physical RAVEL (1.0B 物理 × 2 轮, LOMO 零优化器显存)</option>
-        <option value="35m">35M 快速证伪</option>
-      </select>
-      <label>优化器模式</label>
-      <select id="optMode">
-        <option value="fused_lomo_sgd">Fused LOMO-SGD (训练显存≈推理显存)</option>
-        <option value="lomo_cpu_adamw">CPU-Offloaded Hooked AdamW (0 GPU 优化器显存)</option>
-      </select>
-      <button onclick="startTrain()">启动 Pretrain→Midtrain→SFT→GRPO</button>
-      <pre id="trainOut">尚未启动</pre>
+      <div class="card full">
+        <h3>🧪 在线自定义概念探针（零硬编码：现场抽取任意风格/情绪向量）</h3>
+        <p class="desc">无需预写 JSON：输入几句「正向概念」和「中性基线」文本，现场在 GPU 上跑前向提取特征向量，并自动加入右侧情绪按钮。</p>
+        <div style="display:grid; grid-template-columns:1fr 120px; gap:10px;">
+          <div>
+            <span class="field-label">自定义概念名称</span>
+            <input id="probeName" class="input" value="poetic_ancient" />
+          </div>
+          <div>
+            <span class="field-label">抽取层 L</span>
+            <input id="probeLayer" class="input" type="number" min="1" max="27" value="15" />
+          </div>
+        </div>
+        <span class="field-label">正向示例（每行一句）</span>
+        <textarea id="probePos" class="textarea" rows="3">清风徐来，水波不兴，举酒属客，诵明月之诗。
+长风破浪会有时，直挂云帆济沧海。
+人生若只如初见，何事秋风悲画扇。</textarea>
+        <span class="field-label">中性基线示例（每行一句）</span>
+        <textarea id="probeNeg" class="textarea" rows="3">今天天气不错，我们按计划推进这个任务。
+收到，下面我用常规方式说明具体步骤。
+这是一个常见情况，可以按顺序排查。</textarea>
+        <div class="btn-row">
+          <button class="btn blue" onclick="extractCustomProbe()">现场抽取并加入对话旋钮</button>
+        </div>
+        <pre id="probeOut" class="out">等待抽取...</pre>
+      </div>
     </div>
+  </div>
+</section>
 
-    <div class="card">
-      <h2>3. RMR-0.4 VSA+CBR 记忆检索与 L0 闭环</h2>
-      <input id="rmrQuery" placeholder="输入报错或查询，如: CUDA OOM backward" />
-      <input id="rmrCtx" value="studio:coding" placeholder="语境键 context_tag" />
-      <button onclick="queryRmr()">VSA + 2-Hop 检索</button>
-      <pre id="rmrOut">等待查询...</pre>
-    </div>
+<!-- ==================== TAB 3: ENGINE, 4GB TRAINING & RMR ==================== -->
+<section id="tab-engine" class="view">
+  <div class="page-scroll">
+    <div class="container">
+      <div class="card">
+        <h3>📊 硬件与双引擎遥测</h3>
+        <p class="desc">实时查看 RTX 3050 Ti 4GB 显存、原生 RAVEL(:8080) / 对照(:8081) 与 librmr 状态。</p>
+        <button class="btn" onclick="refreshStatus()">刷新状态</button>
+        <pre id="statusOut" class="out">Loading...</pre>
+      </div>
 
-    <div class="card">
-      <h2>4. L0 符号验证器 (AST/单测/SymPy → 自动写 L0 CBR)</h2>
-      <textarea id="codeIn" rows="4">```python
+      <div class="card">
+        <h3>🚀 4GB Train≈Infer 四阶段训练</h3>
+        <p class="desc">Zero-Grad 可逆耦合 + Chunked CE，单张 4GB 卡运行 Pretrain→Midtrain→SFT→GRPO。</p>
+        <span class="field-label">预设规模</span>
+        <select id="preset" class="select">
+          <option value="1b_effective">1B Effective Looped RAVEL (~260M 物理 × 4 轮)</option>
+          <option value="1b_physical">1B Physical RAVEL (1.033B 物理, 1.101× VRAM)</option>
+          <option value="35m">35M 快速验证</option>
+        </select>
+        <span class="field-label">优化器</span>
+        <select id="optMode" class="select">
+          <option value="fused_lomo_sgd">Fused LOMO-SGD（训练显存 ≈ 推理显存）</option>
+          <option value="lomo_cpu_adamw">CPU-Offload Hooked AdamW（0 GPU 优化器显存）</option>
+        </select>
+        <div class="btn-row"><button class="btn blue" onclick="startTrain()">启动四阶段训练</button></div>
+        <pre id="trainOut" class="out">尚未启动</pre>
+      </div>
+
+      <div class="card">
+        <h3>🧠 RMR-0.4 VSA + CBR 外部记忆检索</h3>
+        <p class="desc">C++17 零依赖 FHRR 语境绑定、L0&gt;L1&gt;L2 权威层级与 WAL 回滚。</p>
+        <input id="rmrQuery" class="input" placeholder="输入报错或检索关键词，如: CUDA OOM backward" />
+        <input id="rmrCtx" class="input" value="studio:coding" style="margin-top:8px;" placeholder="语境标签 context_tag" />
+        <div class="btn-row"><button class="btn" onclick="queryRmr()">VSA + 2-Hop 检索</button></div>
+        <pre id="rmrOut" class="out">等待查询...</pre>
+      </div>
+
+      <div class="card">
+        <h3>✅ L0 符号单测验证器</h3>
+        <p class="desc">运行 Python AST + 单元测试断言，验证通过后自动沉淀为 L0 最高权威记忆。</p>
+        <textarea id="codeIn" class="textarea" rows="4">```python
 def add(a, b):
     return a + b
 ```</textarea>
-      <input id="testIn" value="assert add(2, 3) == 5" placeholder="单元测试断言" />
-      <button onclick="verifyCode()">执行 L0 验证并写入记忆</button>
-      <pre id="verifyOut">等待验证...</pre>
+        <input id="testIn" class="input" style="margin-top:8px;" value="assert add(2, 3) == 5" />
+        <div class="btn-row"><button class="btn blue" onclick="verifyCode()">验证并写入 L0 记忆</button></div>
+        <pre id="verifyOut" class="out">等待验证...</pre>
+      </div>
     </div>
   </div>
-</div>
+</section>
+
 <script>
+const state = {
+  feature: 'none',
+  alpha: 0.0,
+  mode: 'dual_stream_uncapped',
+  history: [],
+  busy: false
+};
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  if (name === 'engine') refreshStatus();
+}
+
+function pickMood(el) {
+  document.querySelectorAll('.mood-card').forEach(c => c.classList.remove('active'));
+  el.classList.add('active');
+  state.feature = el.dataset.feat;
+  const slider = document.getElementById('alphaSlider');
+  if (state.feature === 'none') {
+    slider.value = '0.0';
+    onAlphaChange('0.0');
+  } else if (parseFloat(slider.value) === 0.0) {
+    slider.value = '1.5';
+    onAlphaChange('1.5');
+  }
+}
+
+function onAlphaChange(v) {
+  state.alpha = parseFloat(v);
+  document.getElementById('alphaDisplay').textContent = state.alpha.toFixed(2);
+  const hint = document.getElementById('zoneHint');
+  if (state.alpha === 0) hint.textContent = '当前：0.00（完全无干预，原生自然输出）';
+  else if (state.alpha <= 2.0) hint.textContent = '当前：情绪清晰表达区（推荐范围 0.75 – 2.0）';
+  else hint.textContent = '当前：高倍极限压测区（无 tanh 截断，直观观察抗崩坏能力）';
+}
+
+function pickMode(mode, el) {
+  state.mode = mode;
+  document.querySelectorAll('.mode-opt').forEach(o => o.classList.remove('active'));
+  el.classList.add('active');
+}
+
+function hideWelcome() {
+  const w = document.getElementById('welcomeBox');
+  if (w) w.style.display = 'none';
+}
+
+function appendBubble(role, text, metaText) {
+  hideWelcome();
+  const scroll = document.getElementById('chatScroll');
+  const row = document.createElement('div');
+  row.className = 'msg-row ' + role;
+  const b = document.createElement('div');
+  b.className = 'bubble';
+  b.textContent = text;
+  row.appendChild(b);
+  if (metaText) {
+    const m = document.createElement('div');
+    m.className = 'msg-meta';
+    m.textContent = metaText;
+    row.appendChild(m);
+  }
+  scroll.appendChild(row);
+  scroll.scrollTop = scroll.scrollHeight;
+  return { row, bubble: b };
+}
+
+function clearChat() {
+  state.history = [];
+  const scroll = document.getElementById('chatScroll');
+  scroll.querySelectorAll('.msg-row, .compare-grid').forEach(el => el.remove());
+  const w = document.getElementById('welcomeBox');
+  if (w) w.style.display = '';
+}
+
+function quickAsk(text) {
+  document.getElementById('chatInput').value = text;
+  sendChat();
+}
+
+function handleKey(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendChat();
+  }
+}
+
+async function sendChat() {
+  if (state.busy) return;
+  const input = document.getElementById('chatInput');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+
+  state.busy = true;
+  document.getElementById('sendBtn').disabled = true;
+  appendBubble('user', text, '');
+  state.history.push({ role: 'user', content: text });
+
+  const pending = appendBubble('assistant', '思考中...', '');
+  try {
+    const profile = document.getElementById('modelProfile').value;
+    const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
+    const temp = parseFloat(document.getElementById('chatTemp').value) || 0.35;
+    const r = await fetch('/api/ravel/steer_chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: state.history.slice(-10),
+        model_profile: profile,
+        feature: state.feature,
+        strength: state.alpha,
+        mode: state.mode,
+        layer_idx: layerIdx,
+        layer_end: layerIdx,
+        temperature: temp,
+        max_tokens: 240
+      })
+    });
+    const d = await r.json();
+    const reply = (d.reply || '').trim() || '(空响应)';
+    pending.bubble.textContent = reply;
+    state.history.push({ role: 'assistant', content: reply });
+
+    const spd = d.timings && d.timings.predicted_per_second ? d.timings.predicted_per_second.toFixed(1) + ' t/s' : '';
+    const mTag = state.alpha > 0 && state.feature !== 'none'
+      ? (state.mode + ' · ' + state.feature + ' α=' + state.alpha.toFixed(2) + ' (beta=' + (d.steer.beta || 0).toFixed(2) + ')')
+      : '无干预原生输出';
+    const meta = document.createElement('div');
+    meta.className = 'msg-meta';
+    meta.textContent = [profile === 'native_ravel_1.5b' ? '原生 RAVEL-1.5B' : 'RMR-Coder 1.5B', mTag, spd].filter(Boolean).join(' · ');
+    pending.row.appendChild(meta);
+    document.getElementById('chatScroll').scrollTop = document.getElementById('chatScroll').scrollHeight;
+  } catch (e) {
+    pending.bubble.textContent = '请求失败：' + e;
+  } finally {
+    state.busy = false;
+    document.getElementById('sendBtn').disabled = false;
+    input.focus();
+  }
+}
+
+async function runMoodComparison() {
+  if (state.busy) return;
+  const input = document.getElementById('chatInput');
+  const prompt = input.value.trim() || '今天过得怎么样？跟我聊聊吧。';
+  hideWelcome();
+  state.busy = true;
+  document.getElementById('sendBtn').disabled = true;
+
+  appendBubble('user', '⚡ 一键四情绪同句对照：' + prompt, '零提示词修改 · C++ RAVEL 双流无截断 (α=1.5)');
+  const scroll = document.getElementById('chatScroll');
+  const grid = document.createElement('div');
+  grid.className = 'compare-grid';
+  scroll.appendChild(grid);
+
+  const cases = [
+    { title: '😐 自然基线 (α=0)', feature: 'none', strength: 0.0 },
+    { title: '😊 开心温暖 (α=1.5)', feature: 'joy_warmth', strength: 1.5 },
+    { title: '😢 低落抑郁 (α=1.5)', feature: 'melancholic_sad', strength: 1.5 },
+    { title: '😰 焦虑紧迫 (α=1.5)', feature: 'anxious_desperate', strength: 1.5 }
+  ];
+  const profile = document.getElementById('modelProfile').value;
+  const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
+
+  for (const c of cases) {
+    const card = document.createElement('div');
+    card.className = 'compare-card';
+    card.innerHTML = '<h4><span>' + c.title + '</span></h4><div class="body">生成中...</div>';
+    grid.appendChild(card);
+    scroll.scrollTop = scroll.scrollHeight;
+    try {
+      const r = await fetch('/api/ravel/steer_chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt, model_profile: profile, feature: c.feature, strength: c.strength,
+          mode: 'dual_stream_uncapped', layer_idx: layerIdx, layer_end: layerIdx, max_tokens: 110, temperature: 0.3
+        })
+      });
+      const d = await r.json();
+      card.querySelector('.body').textContent = (d.reply || '').trim();
+    } catch (e) {
+      card.querySelector('.body').textContent = '失败：' + e;
+    }
+    scroll.scrollTop = scroll.scrollHeight;
+  }
+  state.busy = false;
+  document.getElementById('sendBtn').disabled = false;
+}
+
+async function runCollapseLab() {
+  const out = document.getElementById('labOut');
+  const prompt = document.getElementById('labPrompt').value.trim() || '今天过得怎么样？跟我聊聊吧。';
+  const feature = document.getElementById('labFeature').value;
+  const alpha = parseFloat(document.getElementById('labAlpha').value) || 2.0;
+  const profile = document.getElementById('modelProfile').value;
+  const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
+  const modes = [
+    { name: '💥 Naive Linear（原始线性叠加 h+αv）', mode: 'naive_linear' },
+    { name: '🌐 Uncapped Spherical（单流纯几何保范，无 tanh）', mode: 'spherical_uncapped' },
+    { name: '🛡️ RAVEL Dual-Stream（双流伴生隔离，无 tanh）', mode: 'dual_stream_uncapped' }
+  ];
+  let txt = '=== 公平无截断对比 | 模型=' + profile + ' | 特征=' + feature + ' | L' + layerIdx + ' | raw α=' + alpha + ' ===\n';
+  out.textContent = txt + '\n运行中...';
+  for (const m of modes) {
+    const r = await fetch('/api/ravel/steer_chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, model_profile: profile, feature, strength: alpha, mode: m.mode, layer_idx: layerIdx, layer_end: layerIdx, max_tokens: 100, temperature: 0.2 })
+    });
+    const d = await r.json();
+    txt += '\n--- ' + m.name + ' (raw beta=' + (d.steer.beta || 0).toFixed(3) + ') ---\n' + (d.reply || '').trim() + '\n';
+    out.textContent = txt;
+  }
+}
+
+async function extractCustomProbe() {
+  const out = document.getElementById('probeOut');
+  out.textContent = '正在 GPU 上实时提取特征向量（约 3–5 秒）...';
+  try {
+    const name = document.getElementById('probeName').value.trim() || 'custom_concept';
+    const pos = document.getElementById('probePos').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const neg = document.getElementById('probeNeg').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const layerIdx = parseInt(document.getElementById('probeLayer').value, 10) || 15;
+    const r = await fetch('/api/ravel/probe_extract', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, positive_texts: pos, negative_texts: neg, layer_idx: layerIdx })
+    });
+    const d = await r.json();
+    out.textContent = JSON.stringify(d, null, 2);
+    if (d.ok) {
+      const grid = document.getElementById('moodGrid');
+      const btn = document.createElement('button');
+      btn.className = 'mood-card';
+      btn.dataset.feat = d.feature_key;
+      btn.textContent = '🧪 ' + name;
+      btn.onclick = () => pickMood(btn);
+      grid.appendChild(btn);
+      const sel = document.getElementById('labFeature');
+      const opt = document.createElement('option');
+      opt.value = d.feature_key;
+      opt.textContent = '🧪 ' + d.feature_key;
+      sel.appendChild(opt);
+    }
+  } catch (e) {
+    out.textContent = '失败：' + e;
+  }
+}
+
 async function refreshStatus() {
   try {
     const r = await fetch('/api/ravel/status');
-    document.getElementById('statusOut').textContent = JSON.stringify(await r.json(), null, 2);
+    const d = await r.json();
+    document.getElementById('statusOut').textContent = JSON.stringify(d, null, 2);
+    const pill = document.getElementById('statusPill');
+    if (d.servers && d.servers.native_ravel_8080) {
+      pill.textContent = '🟢 原生 RAVEL-1.5B 在线';
+    } else if (d.servers && d.servers.coder_15b_8081) {
+      pill.textContent = '🟡 1.5B 对照版在线';
+    } else {
+      pill.textContent = '🔴 推理服务未就绪';
+    }
   } catch (e) {
-    document.getElementById('statusOut').textContent = 'Error: ' + e;
+    document.getElementById('statusPill').textContent = '🔴 连接异常';
   }
 }
+
 async function startTrain() {
   const body = {
     preset: document.getElementById('preset').value,
     optimizer_mode: document.getElementById('optMode').value,
     pretrain_steps: 4, midtrain_steps: 3, sft_steps: 3, grpo_steps: 2
   };
-  const r = await fetch('/api/ravel/train/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const r = await fetch('/api/ravel/train/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const d = await r.json();
   document.getElementById('trainOut').textContent = JSON.stringify(d, null, 2);
   if (d.job_id) {
@@ -567,130 +1120,23 @@ async function startTrain() {
     }, 1500);
   }
 }
+
 async function queryRmr() {
   const r = await fetch('/api/ravel/rmr/retrieve', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({query: document.getElementById('rmrQuery').value, context_tag: document.getElementById('rmrCtx').value})
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: document.getElementById('rmrQuery').value, context_tag: document.getElementById('rmrCtx').value })
   });
   document.getElementById('rmrOut').textContent = JSON.stringify(await r.json(), null, 2);
 }
+
 async function verifyCode() {
   const r = await fetch('/api/ravel/verify/code', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({response_code: document.getElementById('codeIn').value, test_code: document.getElementById('testIn').value})
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ response_code: document.getElementById('codeIn').value, test_code: document.getElementById('testIn').value })
   });
   document.getElementById('verifyOut').textContent = JSON.stringify(await r.json(), null, 2);
 }
-async function sendSteerChat() {
-  const out = document.getElementById('chatOut');
-  out.textContent = '正在通过 C++ /v1/ravel/steer 注入情绪向量并生成回答...';
-  try {
-    const mode = document.getElementById('steerMode').value;
-    const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
-    const r = await fetch('/api/ravel/steer_chat', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        prompt: document.getElementById('chatInput').value,
-        model_profile: document.getElementById('modelProfile').value,
-        feature: document.getElementById('steerFeature').value,
-        strength: parseFloat(document.getElementById('steerStrength').value),
-        mode,
-        layer_idx: layerIdx,
-        layer_end: layerIdx
-      })
-    });
-    const d = await r.json();
-    const spd = d.timings && d.timings.predicted_per_second ? d.timings.predicted_per_second.toFixed(1) + ' t/s' : '';
-    const tag = mode === 'naive_linear' ? '💥 Naive 线性直接加和' : '🛡️ RAVEL 超球面保范';
-    out.textContent =
-      '[' + tag + '] model=' + d.model_profile +
-      ' | emotion=' + d.feature +
-      ' | active=' + d.steer.active +
-      ' | beta=' + (d.steer.beta || 0).toFixed(4) +
-      ' | norm_preserving=' + d.steer.norm_preserving +
-      ' | layer=' + d.steer.layer_start +
-      (spd ? ' | ' + spd : '') +
-      '\n\nAssistant:\n' + d.reply;
-  } catch (e) {
-    out.textContent = '请求失败: ' + e;
-  }
-}
-async function compareEmotions() {
-  const out = document.getElementById('chatOut');
-  const prompt = document.getElementById('chatInput').value;
-  const profile = document.getElementById('modelProfile').value;
-  const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
-  const cases = [
-    {label: '0️⃣ 无干预基线 (α=0.0)', feature: 'joy_warmth', strength: 0.0},
-    {label: '😊 开心温暖 (joy_warmth, α=+0.8, Uncapped Spherical)', feature: 'joy_warmth', strength: 0.8},
-    {label: '😢 抑郁低落 (melancholic_sad, α=+0.8, Uncapped Spherical)', feature: 'melancholic_sad', strength: 0.8},
-    {label: '😰 焦虑紧迫 (anxious_desperate, α=+0.8, Uncapped Spherical)', feature: 'anxious_desperate', strength: 0.8},
-    {label: '🧊 冷静理性 (calm_focused, α=+0.8, Uncapped Spherical)', feature: 'calm_focused', strength: 0.8}
-  ];
-  let txt = '=== 同句话（无提示词改动 · 无 tanh 截断）纯几何球面保范对照：' + prompt + ' ===\n';
-  out.textContent = txt + '\n生成中...';
-  for (const c of cases) {
-    const r = await fetch('/api/ravel/steer_chat', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({prompt, model_profile: profile, feature: c.feature, strength: c.strength, mode: 'spherical_uncapped', layer_idx: layerIdx, layer_end: layerIdx, max_tokens: 100})
-    });
-    const d = await r.json();
-    txt += '\n--- ' + c.label + ' (raw beta=' + (d.steer.beta || 0).toFixed(3) + ', tanh=false, norm_preserving=true) ---\n' + d.reply + '\n';
-    out.textContent = txt;
-  }
-}
-async function extractCustomProbe() {
-  const st = document.getElementById('probeStatus');
-  st.textContent = '正在 GPU 前向抽取自定义概念特征向量...';
-  try {
-    const name = document.getElementById('probeName').value.trim() || 'custom_concept';
-    const pos = document.getElementById('probePos').value.split('\n').map(s => s.trim()).filter(Boolean);
-    const neg = document.getElementById('probeNeg').value.split('\n').map(s => s.trim()).filter(Boolean);
-    const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
-    const r = await fetch('/api/ravel/probe_extract', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name, positive_texts: pos, negative_texts: neg, layer_idx: layerIdx})
-    });
-    const d = await r.json();
-    if (d.ok) {
-      const sel = document.getElementById('steerFeature');
-      const opt = document.createElement('option');
-      opt.value = d.feature_key;
-      opt.textContent = '🧪 在线抽取: ' + d.feature_key + ' (L' + d.layer_idx + ', r_opt=' + d.r_opt + ')';
-      sel.appendChild(opt);
-      sel.value = d.feature_key;
-      st.textContent = '抽取完成！已选中 ' + d.feature_key + ' (dim=' + d.dim + ', r_opt=' + d.r_opt + ')';
-    } else {
-      st.textContent = '失败: ' + d.error;
-    }
-  } catch (e) {
-    st.textContent = '请求失败: ' + e;
-  }
-}
-async function compareCollapse() {
-  const out = document.getElementById('chatOut');
-  const prompt = document.getElementById('chatInput').value;
-  const profile = document.getElementById('modelProfile').value;
-  const feat = document.getElementById('steerFeature').value;
-  const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
-  const cases = [
-    {label: '💥 Naive Linear (raw α=+2.0, 无保范/无截断)', mode: 'naive_linear', strength: 2.0},
-    {label: '🌐 Uncapped 1-Stream Spherical (raw α=+2.0, 无 tanh)', mode: 'spherical_uncapped', strength: 2.0},
-    {label: '🛡️ RAVEL Dual-Stream Uncapped (raw α=+2.0, 保留 h₁ 伴生流, 无 tanh)', mode: 'dual_stream_uncapped', strength: 2.0},
-    {label: '🛡️ RAVEL Dual-Stream Uncapped (raw α=+4.0, 保留 h₁ 伴生流, 无 tanh)', mode: 'dual_stream_uncapped', strength: 4.0}
-  ];
-  let txt = '=== 公平无截断对比（同模型、同层 L' + layerIdx + '、同向量 ' + feat + '、ZERO tanh）===\nPrompt: ' + prompt + '\n';
-  out.textContent = txt + '\n实测中...';
-  for (const c of cases) {
-    const r = await fetch('/api/ravel/steer_chat', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({prompt, model_profile: profile, feature: feat, strength: c.strength, mode: c.mode, layer_idx: layerIdx, layer_end: layerIdx, max_tokens: 90})
-    });
-    const d = await r.json();
-    txt += '\n--- ' + c.label + ' (raw beta=' + (d.steer.beta || 0).toFixed(3) + ') ---\n' + d.reply + '\n';
-    out.textContent = txt;
-  }
-}
+
 refreshStatus();
 </script>
 </body>
