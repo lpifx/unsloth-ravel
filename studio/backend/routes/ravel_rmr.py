@@ -713,8 +713,8 @@ _DASHBOARD_HTML = r"""<!doctype html>
 
     <div class="side-section">
       <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#cbd5e1; cursor:pointer; margin-bottom:10px;">
-        <input id="isolateTurns" type="checkbox" checked />
-        <span>🧪 调 α 时单轮独立发送（防高 α 乱码污染后续轮次）</span>
+        <input id="isolateTurns" type="checkbox" />
+        <span>🧪 单轮隔离模式（默认关闭以保留多轮上下文；仅做极端 α 崩坏测试时勾选）</span>
       </label>
       <button class="primary-action" onclick="runMoodComparison()">⚡ 同句话一键对比四种心情</button>
     </div>
