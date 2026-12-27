@@ -39,7 +39,7 @@ y_2 = x_2 + \alpha_{\mathrm{res}}\,\mathrm{SwiGLU}(\mathrm{RMSNorm}(y_1)).
 \]
 \textbf{Zero-Grad In-Backward Coupling.} Unlike standard RevNets~\cite{gomez2017revnet} where PyTorch retains a full global gradient buffer across loop steps ($3{,}380.26$\,MB / $2.062\times$ at 847M params), our custom autograd function reconstructs inputs, computes local block gradients, applies an in-place LOMO-style update~\cite{lv2024lomo}, frees the gradient immediately, and returns \texttt{None} to autograd. Paired with chunked cross-entropy ($c=32$), 1.033B training fits in 2,196.52\,MB.
 
-\textbf{4-in-1 Low-KV \& RMR-0.4.} Inside \texttt{llama-kv-cache.cpp} we combine KVM shrinkage $r_{\mathrm{opt}}$, Ledger last-occurrence deletion, Folio SSD paging, and EMA Slot Encoding ($\beta_k = e^{-\ln 2/h_k}$). External memory is handled by zero-dependency C++17 \texttt{librmr} (FHRR VSA cross-context $|\cos|=0.0045$, unbind $1.0000$, strict $L_0>L_1>L_2$ authority, spectral-damped cycles, WAL rollback).
+\textbf{4-in-1 Low-KV \& RMR-0.4 (Subsystems I \& II).} Inside \texttt{llama-kv-cache.cpp} we combine KVM shrinkage $r_{\mathrm{opt}}$, Ledger last-occurrence deletion, Folio SSD paging, and EMA Slot Encoding ($\beta_k = e^{-\ln 2/h_k}$). External memory is handled by zero-dependency C++17 \texttt{librmr} covering Subsystem~II (FHRR VSA cross-context $|\cos|=0.0045$, unbind $1.0000$, strict $L_0>L_1>L_2$ authority, spectral-damped cycles, WAL rollback), Subsystem~I (Theorems~1--2 orthogonal constrained retention updates, $\chi: -1.000\to -10^{-6}$, and Proposition~1 Jacobi SVD Orthogonal Procrustes $Q^*\in SO(d)$ recovering Top-1 recall $0/8\to 8/8$ under $1.50$\,rad drift), and a live Phase~2 zero-initialized \texttt{rmr\_v\_in} hidden-state sentinel bridge ($h' = h + \tanh(\gamma)W_o v_t$) inside \texttt{llama-server}.
 
 \begin{figure*}[t]
 \centering
@@ -97,9 +97,9 @@ Ortho.\ Sph.\ (1-Stream) & 0.5 & 135.94 & 31,708 & 535,364 \\
 \end{tabular}
 \end{table}
 
-\section{Production Readiness and Limitations}
-\textbf{Production-Ready Today:} Chunked CE + Zero-Grad Reversible full-parameter tuning cuts GPU VRAM by 7.5--9$\times$ (enabling 1B--3B full fine-tuning on 4--8\,GB edge GPUs and 7B--14B on 16--24\,GB cards); 4-in-1 Low-KV and C++17 \texttt{librmr} run natively inside \texttt{llama-server}.
-\textbf{Limitations:} Reversible backward recomputation imposes a $6.7\times$ step-to-inference latency ratio without fused CUDA/Triton reversible kernels; pure LOMO-SGD converges slower than AdamW on multi-billion-token pretraining (mitigated by pinned CPU AdamW at PCIe cost).
+\section{Research Prototype Status and Limitations}
+\textbf{Current Status: Research Prototype (Phases 1--2 Verified).} All headline claims are experimentally reproducible on consumer 4\,GB hardware, including fluent open-domain Native \texttt{LLM\_ARCH\_RAVEL-1.5B} upcycling via invertible affine coupling ($\gamma=0.75$, zero-shot PPL $3.698$ vs.\ $3.779$ baseline, 30\,t/s CPU), 7.8$\times$ lower full-parameter training VRAM, 4-in-1 Low-KV caching, and standalone C++17 \texttt{librmr} (Subsystems~I \& II + Phase~2 sentinel bridge).
+\textbf{Honest Barriers Before Production:} (1)~Reversible backward recomputation imposes a $6.7\times$ step-to-inference latency ratio without fused CUDA/Triton reversible kernels; (2)~pure LOMO-SGD converges slower than AdamW on multi-billion-token pretraining (mitigated by pinned CPU AdamW at PCIe cost); (3)~even RAVEL Dual-Stream steering collapses at extreme uncapped multipliers ($\alpha>1.0$ raw RMS, or $>3\times$ natural amplitude on 1.5B), and vectors are model- and stream-specific; (4)~Phase~3 full multi-billion-token scratch pretraining with recurrent looping and standalone blackboard state $b_t$ remains future cluster work.
 
 \bibliographystyle{plain}
 \bibliography{references}

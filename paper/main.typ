@@ -116,7 +116,7 @@ Consumer laptops routinely serve 1B–3B language models at interactive speeds, 
 - *1.101× Train-to-Inference VRAM parity at 1.033B parameters.* Moving weight updates inside the reversible backward function eliminates global gradient buffers, fitting full-parameter 1.033B (44 effective layers) training in *2,196.52 MB* against *1,994.55 MB* inference (Section 3.1).
 - *Native `LLM_ARCH_RAVEL` & 4-in-1 Low-KV in C++.* We register `general.architecture = "ravel"` directly in `llama.cpp` alongside KVM shrinkage, Ledger eviction (28.91× at 64k), Folio SSD paging (204.8× GPU KV reduction, $lt.eq 80$ KiB/step), EMA Slot Encoding, and vendored C++17 `librmr` (Sections 2.3 & 3.2).
 - *Honest uncapped SAE steering & dual-stream anti-collapse.* Removing all artificial `tanh` ceilings, we prove empirically that single-stream hypersphere norm preservation alone still collapses at $alpha=0.5$, whereas RAVEL's dual-stream coupling doubles the safe threshold to $alpha=1.0$ and reduces extreme-$alpha$ perplexity by 132×–252× (Section 3.3).
-- *Explicit production-readiness audit.* We separate immediately deployable VRAM savings (7.5–9× smaller GPUs for fine-tuning) from honest research bottlenecks (6.7× step latency from Python-level recomputation and SGD vs. AdamW trade-offs, Section 4).
+- *Explicit research-prototype status & limitations.* We explicitly separate verified Phase 1–2 mechanism results (7.8× VRAM reduction at 1.033B, C++17 Subsystem I+II + Procrustes $"SO"(d)$ drift recovery, live Phase 2 `rmr_v_in` sentinel bridge) from remaining barriers to production deployment (6.7× step latency without fused CUDA reversible kernels, LOMO-SGD convergence, and high-multiplier steering breakdown on 1.5B models, Section 4).
 
 #place(bottom, float: true, clearance: 10pt)[
   #line(length: 42%, stroke: 0.4pt + black)
@@ -164,7 +164,7 @@ Inside `llama-kv-cache.cpp` and `unsloth/ravel/`, four orthogonal mechanisms com
 3. *Folio SSD-Backed Sparse Archive* (Li, 2026a): Pages cold KV rows to NVMe via POSIX `pread`/`pwrite` while holding a bounded hot GPU pool (`15.0 MB` resident, `17.3 KiB/step` $lt.eq 80$ KiB budget).
 4. *EMA Slot Encoding* (Li, 2026c): Tracks per-slot history via transcendental decay rates $beta_k = exp(-ln 2 / h_k)$—zero trainable encoder parameters and zero BPTT (`0.00e+00` batch-vs-$O(1)$-stream numerical discrepancy).
 
-For verifiable episodic recall, `vendor/librmr/` provides a zero-dependency C++17 Case-Based Reasoning (CBR) store statically linked into `llama-server`. It binds contexts via Fourier Holographic Reduced Representations (FHRR; $|"cos"| = 0.0045$ cross-context interference, $1.0000$ exact unbinding), enforces strict authority precedence ($L_0 > L_1 > L_2$; rejecting $L_2$ refutation of $L_0$ verified facts with `rc = -2`), damps cyclic refutation graphs spectrally (`0.750 -> 0.299`), and supports `.rmr.wal` epoch rollback.
+For verifiable episodic recall, `vendor/librmr/` provides a zero-dependency C++17 memory engine statically linked into `llama-server`, implementing both *Subsystem II* (FHRR VSA context binding with $|"cos"| = 0.0045$ cross-context interference and $1.0000$ unbinding, $L_0 > L_1 > L_2$ authority rejecting $L_2$ refutation of $L_0$ with `rc = -2`, spectral-damped cyclic refutation `0.750 -> 0.299`, and `.rmr.wal` rollback) and *Subsystem I* (`rmr_subsystem1_step` enforcing Theorem 1 preconditioned updates + Theorem 2 orthogonal gradient projection `chi: -1.000 -> -1e-6`, plus Proposition 1 zero-dependency Jacobi SVD Orthogonal Procrustes alignment $Q^* in "SO"(d)$ with determinant sign correction, recovering `1.50 rad` rotation drift Top-1 recall from `0/8` to `8/8` at `det = 1.0000`, `ortho_err = 4.26e-12`). Inside `llama-server`, Phase 2 hidden-state bridging feeds retrieved `v_out` into intermediate activations via the zero-initialized sentinel gate $h' = h + tanh(gamma) W_o v_t$, gated by Beta-Bernoulli `NEED_VERIFY` so empty or uncertain memory preserves bit-identical backbone output.
 
 == Uncapped Steering Geometries & Dual-Stream Isolation
 
@@ -259,28 +259,28 @@ To test anti-collapse steering without any hidden `tanh` saturation, we trained 
   [*RAVEL Dual-Stream*], [*1.0*], [*20.87*], [*104.2*], [*1,898.5*],
 )
 
-== Native `LLM_ARCH_RAVEL` GGUF & End-to-End Serving
+== Native `LLM_ARCH_RAVEL-1.5B` Upcycling & End-to-End Serving
 
-Table 4 summarizes our compiled AVX-512 `llama.cpp-ravel` artifacts (`exp_native_gguf_e2e.json`), running fully on CPU while freeing 100% of the 4 GB GPU for PyTorch/Unsloth training. In live C++ verification at raw $alpha=2.0$ (zero `tanh`), `naive_linear` degrades into broken syntax with cross-lingual token leaks, whereas `dual_stream_uncapped` preserves fluent emotional Chinese.
+To validate fluent open-domain chat on native `LLM_ARCH_RAVEL` (`general.architecture = "ravel"`) without requiring cluster-scale scratch pretraining, we introduce *Invertible Affine Dual-Stream Upcycling* ($y_1 = (1-gamma)x_1 + gamma x_2 + "Attn"("Norm"(x_2))$, $y_2 = (1-gamma)x_2 + gamma y_1 + "SwiGLU"("Norm"(y_1))$, $gamma = 0.75$, exact algebraic inverse via division by $1-gamma$). Zero-shot PPL on `Qwen2.5-1.5B` drops from `3.779` to `3.698`; 3-epoch reversible dual-stream adaptation on our 4 GB RTX 3050 Ti (`3,205.9 MB` peak VRAM) lowers dialogue PPL from `33.51` to `5.515`, exporting `ravel_1.5b_native_q4_k_m.gguf` (`940 MB`, `30 t/s` AVX-512 CPU, Table 4). Using Anthropic's natural contrast-amplitude unit ($1.0times = "rms"(mu_"emo" - mu_"neu") / "rms"(h_"neu") approx 0.35$), `dual_stream_uncapped` expresses distinct emotions in fluent Chinese across `1.0×–2.5×`, while honestly entering collapse beyond `~3×` on 1.5B.
 
 #icml_table(
-  [*Table 4.* _Verified GGUF deployments on modded `llama.cpp-ravel` (AVX-512 CPU, vendored `librmr`)._],
+  [*Table 4.* _Verified GGUF deployments on modded `llama.cpp-ravel` (AVX-512 CPU, vendored C++17 `librmr` Subsystems I+II)._],
   (1.4fr, auto, auto, 1.4fr),
   (left, right, right, left),
   ([*Model Artifact*], [*Size*], [*Speed*], [*Verified Capability*]),
-  [`ravel_1b_native` Q4], [106 MB], [79.8 t/s], [Native `LLM_ARCH_RAVEL` 16L],
-  [`ravel_chat` Q8], [15 MB], [1,650 t/s], [Loss `8.32->0.031`, `/v1/ravel/steer`],
-  [`rmr_coder_1.5b` Q4], [940 MB], [29.0 t/s], [L0 unit-test `1.0` + RMR CBR],
-  [`qwen35_0.8b` Q4], [510 MB], [38+ t/s], [RMR bridge + `1,971 MB` train],
+  [`ravel_1.5b_native` Q4], [940 MB], [30.0 t/s], [Native `LLM_ARCH_RAVEL` $gamma=0.75$, open chat],
+  [`ravel_1b_native` Q4], [106 MB], [79.8 t/s], [Looped `LLM_ARCH_RAVEL` 16L],
+  [`rmr_coder_1.5b` Q4], [940 MB], [29.0 t/s], [L0 unit-test `1.0` + Phase 1/2 RMR],
+  [`qwen35_0.8b` Q4], [510 MB], [38+ t/s], [RMR sentinel bridge + `1,971 MB` train],
 )
 
-= Production Readiness and Limitations
+= Prototype Status, Engineering Verdict, and Limitations
 
-Can RAVEL-Blackboard be deployed in production today to drastically cut GPU requirements? We separate verified engineering wins from current limitations:
+*Research Prototype Status (Not Production-Ready Turnkey).* We explicitly classify this release as a *verified Phase 1–2 research prototype*, not a drop-in production replacement:
 
-*Immediately production-ready.* (1) *Full-parameter fine-tuning & mid-training on 7.5–9× smaller GPUs:* Zero-Grad Reversible Coupling + Chunked CE enables full-parameter tuning of 1B–3B models on 4–8 GB edge GPUs and 7B–14B models on single 16–24 GB cards without LoRA rank constraints. (2) *Standalone `llama.cpp-ravel` serving:* 4-in-1 Low-KV, vendored C++17 `librmr`, and `dual_stream_uncapped` steering build cleanly via standard CMake with zero Python runtime dependency. (3) *Auditable steering:* Pairing dual-stream isolation with an explicit, opt-in trust region gives predictable behavior modulation without silently masking experiment curves.
+*Verified Engineering Gains.* (1) *7.8× Lower Full-Param Training VRAM:* Zero-Grad Reversible Coupling + Chunked CE fits 1.033B full-parameter training into `2,196.5 MB` on a 4 GB laptop GPU. (2) *Standalone C++17 `librmr` (Subsystems I & II):* FHRR VSA, Beta-Bernoulli `NEED_VERIFY`, L0/L1/L2 authority, spectral-damped cycles, WAL rollback, Theorem 1–2 orthogonal updates, and Jacobi SVD Procrustes $"SO"(d)$ drift recovery (`0/8 -> 8/8`) all build zero-dependency and pass unit tests inside `llama.cpp-ravel`, alongside Phase 2 `rmr_v_in` zero-init sentinel bridging. (3) *4-in-1 Low-KV:* Ledger (`28.91×`) and Folio SSD paging (`204.8×` GPU KV reduction) bound long-context inference memory.
 
-*Current limitations.* (1) *Latency trade-off (`6.7×` step vs. inference):* Reversible backward recomputation adds ~33% FLOPs and Python hook dispatch overhead; large-scale pretraining requires fused Triton/CUDA reversible kernels. (2) *Optimizer convergence:* Zero-state LOMO-SGD trails AdamW on multi-billion-token pretraining; pinned CPU AdamW recovers AdamW dynamics at PCIe transfer cost. (3) *Pretraining scale:* Native `LLM_ARCH_RAVEL` models here validate 1.033B parity and 4M–24M scratch convergence on a laptop GPU; frontier 30B+ quality comparisons require multi-GPU cluster runs.
+*Honest Barriers Remaining Before Production.* (1) *Step Latency (`6.7×` vs. inference):* Reversible recomputation and Python-level autograd dispatch impose heavy wall-clock overhead; production training requires fused CUDA/Triton reversible kernels. (2) *Optimizer Convergence:* Zero-state LOMO-SGD converges slower than AdamW on long pretraining runs (mitigated by pinned CPU AdamW at PCIe cost). (3) *High-Multiplier Steering Collapse:* Even RAVEL Dual-Stream collapses at extreme uncapped multipliers ($alpha > 1.0$ raw RMS, or $>3times$ natural amplitude on 1.5B), and steering vectors are model- and stream-specific rather than portable across checkpoints. (4) *Phase 3 Pretraining Gap:* `ravel_1.5b_native` uses invertible affine upcycling (`loop_steps=1`, no factorized C++ embeddings or standalone blackboard $b_t$); full multi-billion-token Phase 3 scratch pretraining remains future cluster work.
 
 = Conclusion
 
@@ -361,4 +361,10 @@ Table 6 details all five architecture variants trained on the identical real sou
 
 = Reproducibility & C++17 `librmr` Verification Audit
 
-Running `python3 paper/data/check.py` (standard library only) validates all six SHA-256 digests in `paper/data/SHA256SUMS` and asserts every headline metric in Tables 1–6. Independently, the vendored C++17 test suite (`llama.cpp/vendor/librmr/tests/test_rmr.cpp`) passes all invariant checks: FHRR cross-context $|"cos"| = 0.0045$, exact unbinding `1.0000`, $L_2$-refutes-$L_0$ rejection `rc = -2`, cyclic spectral-damped confidence `0.750 -> 0.299`, and `.rmr.wal` rollback restoration to `0.750`.
+Running `python3 paper/data/check.py` (standard library only) validates all six SHA-256 digests in `paper/data/SHA256SUMS` and asserts every headline metric in Tables 1–6. Independently, the vendored zero-dependency C++17 test suite (`llama.cpp/vendor/librmr/tests/test_rmr.cpp`) passes all 7 invariant checks covering both Subsystem I and Subsystem II:
+1. FHRR VSA cross-context interference $|"cos"| = 0.0045$ and exact unbinding `1.0000`;
+2. L0 CBR retrieve (`C = 0.917`, `sigma = 0.077`, `need_verify = 0`) and strict $L_2$-refutes-$L_0$ rejection (`rc = -2`);
+3. Cyclic spectral-damped cascade convergence (`C: 0.750 -> 0.299`, $kappa = 0.500$, $d_"max" = 0.900$);
+4. `.rmr.wal` epoch rollback restoration (`0.750`);
+5. *Subsystem I (Theorems 1 & 2)*: `rmr_subsystem1_step` projects conflicting retention gradient `chi: -1.000 -> -1e-6` (`p_i = 0.078`, Theorem 2 second-order bound `4.9e-5`) and blocks $L_2$ updates on $L_0$ slots (`rc = -2`);
+6. *Proposition 1 (Anchor Procrustes $"SO"(32)$)*: Under extreme `1.50 rad` rotation drift, `rmr_procrustes_align` recovers Top-1 recall from `0/8` to `8/8` (`100%`) with zero re-encoding (`det = 1.0000`, `ortho_err = 4.26e-12`, `eps_proc = 2.34e-8`).

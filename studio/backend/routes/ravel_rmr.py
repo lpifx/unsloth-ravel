@@ -121,6 +121,12 @@ class CustomProbeRequest(BaseModel):
     layer_idx: int = Field(default=15, ge=1, le=27)
 
 
+_NATIVE_15B_EMOTION_FILE = Path(
+    os.environ.get(
+        "RAVEL_NATIVE_15B_EMOTION_FILE",
+        "/media/data/RMR-newAI/runs/native_ravel_1.5b/emotion_vectors.json",
+    )
+)
 _EMOTION_15B_FILE = Path(
     os.environ.get(
         "RAVEL_EMOTION_15B_FILE",
@@ -212,18 +218,21 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
     vec: List[float] = []
     r_opt = 0.96
     default_layer = 15
-    naive_layer_rms = 1.06
+    naive_layer_rms = 0.872 if is_native else 1.06
+    nat_scale = 0.35
     active_strength = 0.0 if req.feature == "none" else req.strength
 
     if abs(active_strength) > 1e-6:
+        emo_file = _NATIVE_15B_EMOTION_FILE if (is_native and _NATIVE_15B_EMOTION_FILE.exists()) else _EMOTION_15B_FILE
         if req.feature in _custom_probes:
             cp = _custom_probes[req.feature]
             vec = cp["vector"]
             r_opt = float(cp["r_opt"])
             default_layer = int(cp["layer_idx"])
             naive_layer_rms = float(cp["layer_rms"])
-        elif _EMOTION_15B_FILE.exists():
-            edata = json.loads(_EMOTION_15B_FILE.read_text(encoding="utf-8"))
+            nat_scale = float(cp.get("natural_scale", 0.35))
+        elif emo_file.exists():
+            edata = json.loads(emo_file.read_text(encoding="utf-8"))
             default_layer = int(edata.get("layer_idx", 15))
             target_layer_key = str(req.layer_idx if req.layer_idx is not None else default_layer)
             by_layer = edata.get("vectors_by_layer", {})
@@ -233,10 +242,15 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
             ropt_by_layer = edata.get("r_opt_by_layer", {})
             ropt_map = ropt_by_layer.get(target_layer_key, edata.get("r_opt", {}))
             r_opt = float(ropt_map.get(key, 0.96))
-            naive_layer_rms = float(edata.get("layer_rms", {}).get(target_layer_key, 1.06))
+            naive_layer_rms = float(edata.get("layer_rms", {}).get(target_layer_key, naive_layer_rms))
+            ns_by_layer = edata.get("natural_scale_by_layer", {})
+            ns_map = ns_by_layer.get(target_layer_key, edata.get("natural_scale", {}))
+            nat_scale = float(ns_map.get(key, 0.35))
 
     target_layer = req.layer_idx if req.layer_idx is not None else default_layer
     target_layer_end = req.layer_end if req.layer_end is not None else target_layer
+    # Anthropic-style natural-amplitude unit: k=1.0x equals 1.0x measured rms(mean_emo - mean_neu)/rms(h_neu) (NO tanh cap!)
+    scaled_strength = active_strength * nat_scale
 
     msg_list: List[Dict[str, str]] = []
     if req.messages:
@@ -249,8 +263,8 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
         steer_resp = await client.post(
             f"{llama_url}/v1/ravel/steer",
             json={
-                "vector": vec if abs(active_strength) > 1e-6 else [],
-                "strength": active_strength,
+                "vector": vec if abs(scaled_strength) > 1e-6 else [],
+                "strength": scaled_strength,
                 "mode": req.mode,
                 "max_angle_tan": req.max_angle_tan,
                 "r_opt": r_opt,
@@ -668,14 +682,14 @@ _DASHBOARD_HTML = r"""<!doctype html>
     </div>
 
     <div class="side-section">
-      <h3>2. 调节原始强度 α（无隐藏 tanh）</h3>
+      <h3>2. 调节自然幅度倍数 k×（同 Anthropic/视频口径，无 tanh）</h3>
       <div class="slider-box">
         <div class="slider-head">
-          <span>当前强度</span>
-          <span id="alphaDisplay" class="alpha-val">0.0</span>
+          <span>当前倍数</span>
+          <span id="alphaDisplay" class="alpha-val">0.00×</span>
         </div>
-        <input id="alphaSlider" type="range" min="0" max="8" step="0.25" value="0.0" oninput="onAlphaChange(this.value)" />
-        <div id="zoneHint" class="zone-bar">当前：0.0（完全无干预，原生自然输出）</div>
+        <input id="alphaSlider" type="range" min="0" max="6" step="0.25" value="0.0" oninput="onAlphaChange(this.value)" />
+        <div id="zoneHint" class="zone-bar">当前：0.00×（1.0× = 该情绪的自然激活幅度，推荐 1.0×–2.5×）</div>
       </div>
     </div>
 
@@ -698,6 +712,10 @@ _DASHBOARD_HTML = r"""<!doctype html>
     </div>
 
     <div class="side-section">
+      <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#cbd5e1; cursor:pointer; margin-bottom:10px;">
+        <input id="isolateTurns" type="checkbox" checked />
+        <span>🧪 调 α 时单轮独立发送（防高 α 乱码污染后续轮次）</span>
+      </label>
       <button class="primary-action" onclick="runMoodComparison()">⚡ 同句话一键对比四种心情</button>
     </div>
 
@@ -865,11 +883,11 @@ function pickMood(el) {
 
 function onAlphaChange(v) {
   state.alpha = parseFloat(v);
-  document.getElementById('alphaDisplay').textContent = state.alpha.toFixed(2);
+  document.getElementById('alphaDisplay').textContent = state.alpha.toFixed(2) + '×';
   const hint = document.getElementById('zoneHint');
-  if (state.alpha === 0) hint.textContent = '当前：0.00（完全无干预，原生自然输出）';
-  else if (state.alpha <= 2.0) hint.textContent = '当前：情绪清晰表达区（推荐范围 0.75 – 2.0）';
-  else hint.textContent = '当前：高倍极限压测区（无 tanh 截断，直观观察抗崩坏能力）';
+  if (state.alpha === 0) hint.textContent = '当前：0.00×（完全无干预，原生自然输出）';
+  else if (state.alpha <= 2.5) hint.textContent = '当前：清晰情绪表达区（1.0× = 自然幅度，同 Anthropic 口径）';
+  else hint.textContent = '当前：高倍压测区（无 tanh 截断，1.5B 模型 >3× 将进入崩坏临界）';
 }
 
 function pickMode(mode, el) {
@@ -940,11 +958,13 @@ async function sendChat() {
     const profile = document.getElementById('modelProfile').value;
     const layerIdx = parseInt(document.getElementById('steerLayer').value, 10) || 15;
     const temp = parseFloat(document.getElementById('chatTemp').value) || 0.35;
+    const isolate = document.getElementById('isolateTurns').checked && state.alpha > 0 && state.feature !== 'none';
+    const sendMsgs = isolate ? [{ role: 'user', content: text }] : state.history.slice(-10);
     const r = await fetch('/api/ravel/steer_chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        messages: state.history.slice(-10),
+        messages: sendMsgs,
         model_profile: profile,
         feature: state.feature,
         strength: state.alpha,
@@ -958,7 +978,12 @@ async function sendChat() {
     const d = await r.json();
     const reply = (d.reply || '').trim() || '(空响应)';
     pending.bubble.textContent = reply;
-    state.history.push({ role: 'assistant', content: reply });
+    if (!isolate) {
+      state.history.push({ role: 'assistant', content: reply });
+    } else {
+      // Do not pollute multi-turn history with steering experiments
+      state.history.pop();
+    }
 
     const spd = d.timings && d.timings.predicted_per_second ? d.timings.predicted_per_second.toFixed(1) + ' t/s' : '';
     const mTag = state.alpha > 0 && state.feature !== 'none'

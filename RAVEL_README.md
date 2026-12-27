@@ -1,4 +1,6 @@
-# unsloth-ravel — 4 GB 1.033B Train≈Infer Parity + RAVEL-Blackboard + Top-K SAE Uncapped Steering Studio
+# unsloth-ravel — Research Prototype: 4 GB 1.033B Train≈Infer Parity + RAVEL-Blackboard + Top-K SAE Uncapped Steering Studio
+
+> **Status: Research Prototype (Phase 1–2 Verified).** Demonstrates 1.101× VRAM parity (`2,196 MB` for 1.033B physical params) with honest `6.7×` step-latency trade-off and LOMO-SGD vs. AdamW limits; not yet a turnkey production pretraining replacement (see `paper/RAVEL_Preprint_v1.pdf` Section 4).
 
 Companion training, research, and Unsloth Studio repository for the **RAVEL-Blackboard + RMR-0.4** preprint (`paper/RAVEL_Preprint_v1.pdf`).
 Native C++ inference runtime: https://github.com/lpifx/llama.cpp-ravel
