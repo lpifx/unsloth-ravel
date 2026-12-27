@@ -204,15 +204,15 @@ Table 1 reports *both* empirically measured GPU VRAM / Host RSS / step latency o
 
 #icml_table(
   [*Table 1.* _Measured 4 GB RTX 3050 Ti GPU VRAM, Host RSS delta, and step latency (`exp_1b_vram_parity.json`, `v1.1` runs)._],
-  (1.9fr, auto, auto, auto, auto),
+  (1.55fr, auto, auto, auto, auto),
   (left, right, right, right, right),
-  ([*Configuration*], [*Phys. P*], [*GPU Peak*], [*Host $Delta$*], [*Step ms*]),
-  [Std BF16 + FP32 AdamW], [1.032B], [OOM (~17.2G)], [—], [—],
-  [Rev/Ckpt + GPU Grads], [1.032B], [OOM (~4.3G)], [—], [—],
-  [Rev. Grad Accum (meas.)], [0.847B], [3,380 MB], [—], [—],
-  [*RAVEL-v1.1 Exact $R=1$*], [*1.032B*], [*2,135 MB (1.07×)*], [+62 MB], [253 ms],
-  [*RAVEL-v1.1 Looped $R=2$*], [*1.033B*], [*2,197 MB (1.10×)*], [~2.0 GB], [711 ms],
-  [*Studio Dual-Str. 1.5B*], [*1.54B*], [*3,065 MB (1.03×)*], [~0.2 GB], [—],
+  ([*Method*], [*Phys.*], [*GPU Peak*], [*Host*], [*ms*]),
+  [Std BF16+AdamW], [1.03B], [OOM (≈17.2G)], [—], [—],
+  [Rev.+GPU Grads], [1.03B], [OOM (≈4.3G)], [—], [—],
+  [Rev. Grad Accum], [0.85B], [3,380 MB], [—], [—],
+  [*RAVEL v1.1 $R=1$*], [*1.03B*], [*2,135M (1.07×)*], [+62M], [253],
+  [*RAVEL v1.1 $R=2$*], [*1.03B*], [*2,197M (1.10×)*], [≈2.0G], [711],
+  [*Studio 1.5B Dual*], [*1.54B*], [*3,065M (1.03×)*], [≈0.2G], [—],
 )
 
 == 4-in-1 KV Compression (2k–64k) & 5-Way Ablation
