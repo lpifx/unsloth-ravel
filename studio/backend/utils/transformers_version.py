@@ -1142,6 +1142,15 @@ def _config_needs_457(cfg: dict) -> bool:
 
 
 def _config_needs_530(cfg: dict) -> bool:
+    # If the main environment already has transformers >= 5.20 (e.g. 5.27.1), never downgrade
+    # to the legacy 5.3.0 sidecar (whose huggingface_hub 1.x conflicts with unsloth / hf_hub 2.x).
+    try:
+        import importlib.metadata as _im
+        _ver = tuple(int(p) for p in _im.version("transformers").split(".")[:2])
+        if _ver >= (5, 20):
+            return False
+    except Exception:
+        pass
     return _config_matches_tier(
         cfg,
         _TRANSFORMERS_530_ARCHITECTURES,
