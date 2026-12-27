@@ -28,6 +28,10 @@ from .triton_kernels import (
     triton_fused_lomo_sgd_step,
     triton_rmsnorm,
 )
+from .sublinear_hf_cache import (
+    RavelSublinearDynamicCache,
+    build_ledger_sublinear_causal_mask,
+)
 
 __all__ = [
     "RavelBlackboardConfig",
@@ -53,4 +57,6 @@ __all__ = [
     "triton_reversible_inv",
     "triton_fused_lomo_sgd_step",
     "triton_rmsnorm",
+    "RavelSublinearDynamicCache",
+    "build_ledger_sublinear_causal_mask",
 ]

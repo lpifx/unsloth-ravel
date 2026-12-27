@@ -920,8 +920,32 @@ def _stoppable_prompt(model, events):
             hook.remove()
 
 
+def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict) -> None:
+    """Attach RAVEL O(S + W + C_max) KVM r_opt Sublinear KV Cache to standard Transformer generate()."""
+    if os.environ.get("UNSLOTH_RAVEL_SUBLINEAR_KV", "1") == "0":
+        return
+    if "past_key_values" in kwargs and kwargs["past_key_values"] is not None:
+        return
+    if kwargs.get("use_cache") is False:
+        return
+    # Skip hybrid linear-recurrent architectures (e.g. Qwen3.5 GatedDeltaNet / Mamba) that use custom cache classes
+    mtype = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
+    if any(tag in mtype for tag in ("qwen3_5", "mamba", "jamba", "hybrid", "rwkv")):
+        return
+    try:
+        from unsloth.ravel.sublinear_hf_cache import RavelSublinearDynamicCache
+        kwargs["past_key_values"] = RavelSublinearDynamicCache(
+            window_size=int(os.environ.get("RAVEL_KV_WINDOW", "256")),
+            sink_tokens=int(os.environ.get("RAVEL_KV_SINKS", "4")),
+            max_clusters=int(os.environ.get("RAVEL_KV_CLUSTERS", "64")),
+        )
+    except Exception:
+        pass
+
+
 def _generate_supported(model, generation_kwargs: dict):
     kwargs = _supported_generate_kwargs(model, generation_kwargs)
+    _maybe_attach_ravel_sublinear_cache(model, kwargs)
     try:
         with _stoppable_prompt(model, _stop_events(generation_kwargs)):
             return model.generate(**kwargs)

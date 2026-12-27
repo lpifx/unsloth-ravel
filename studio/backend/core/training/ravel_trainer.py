@@ -421,6 +421,7 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
 
         from transformers import AutoModelForCausalLM, AutoTokenizer
         from unsloth.ravel.parity_trainer import ParityTrainConfig, TrainInferParityOptimizer
+        from unsloth.ravel.sublinear_hf_cache import build_ledger_sublinear_causal_mask
 
         hf_token = config.get("hf_token") or None
         tokenizer = AutoTokenizer.from_pretrained(load_target, token=hf_token, trust_remote_code=True)
@@ -506,15 +507,20 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             total_tokens += int(ids.numel())
 
             # Forward through TRUE Invertible Affine Dual-Stream RAVEL coupling with per-layer checkpointing
+            # + Ledger Last-Occurrence Sublinear Causal Mask (sinks + window + last occurrence of recurring tokens!)
             B, T = ids.shape
             h = backbone.embed_tokens(ids)
             pos_ids = torch.arange(T, device=device).unsqueeze(0)
             pos_emb = backbone.rotary_emb(h, pos_ids)
-            # Qwen3.5 / VLM 3D mRoPE compatibility: if rotary_emb returns (cos, sin), pass directly
+            sublinear_mask, kv_active_ratio = build_ledger_sublinear_causal_mask(
+                ids, window=128, sink_tokens=4, dtype=h.dtype
+            )
+            kv_red = round(1.0 / max(1e-4, kv_active_ratio), 2)
             x1 = h
             x2 = h
             for blk_fn in dual_blocks:
-                x1, x2 = grad_checkpoint(blk_fn, x1, x2, None, pos_ids, pos_emb, use_reentrant=False)
+                # Pass sublinear Ledger mask to full self_attn layers; linear_attn layers use None (already O(1) state!)
+                x1, x2 = grad_checkpoint(blk_fn, x1, x2, sublinear_mask if not is_hybrid_linear else None, pos_ids, pos_emb, use_reentrant=False)
             h_out = backbone.norm(0.5 * (x1 + x2))
 
             # Chunked cross-entropy over vocabulary (avoids allocating full [B, T, 151936] FP32 logit spike!)
@@ -553,7 +559,7 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
                 grad_norm=None,
                 num_tokens=total_tokens,
                 eval_loss=None,
-                status_message=f"RAVEL 双流可逆训练 {step}/{max_steps} | loss={loss_val:.4f} | VRAM {peaks['gpu_peak_mb']:.0f} MB ({ratio:.2f}× 推理)",
+                status_message=f"RAVEL 双流可逆+亚线性KV {step}/{max_steps} | loss={loss_val:.4f} | VRAM {peaks['gpu_peak_mb']:.0f} MB ({ratio:.2f}× 推理) | 亚线性KV {kv_red:.2f}×",
                 memory_peaks=peaks,
             )
 
