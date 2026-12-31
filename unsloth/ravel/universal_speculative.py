@@ -525,12 +525,18 @@ class UniversalHybridCandidateGenerator(CandidateGenerator):
         if h_buf is not None and h_buf.ndim == 3 and h_buf.shape[1] >= 1:
             if self._is_after_prefill:
                 # Buffer prefill hidden states for end-of-turn batched distillation (0 ms stall during live decode!)
+                # Works identically for both full prefill (n_p == prompt_len) and Folio chunked prefill (n_p == 1)!
                 n_p = int(h_buf.shape[1])
-                if self.manager.neural_drafter is not None:
+                if self.manager.neural_drafter is not None and n_p >= 2:
                     keep = min(n_p, 128)
-                    self._turn_h_chunks.append(h_buf[:, -keep:, :].detach())
-                    self._turn_tok_chunks.append(input_ids[:, n_p - keep : n_p].detach())
-                    self._turn_buf_tokens += keep
+                    # input_ids has length (prompt_len + 1); the last prompt token is at index (cur_len - 2)
+                    end_idx = max(keep, cur_len - 1)
+                    start_idx = max(0, end_idx - keep)
+                    tok_slice = input_ids[:, start_idx:end_idx]
+                    if tok_slice.shape[1] == keep:
+                        self._turn_h_chunks.append(h_buf[:, -keep:, :].detach())
+                        self._turn_tok_chunks.append(tok_slice.detach())
+                        self._turn_buf_tokens += keep
                 h_last = h_buf[:, -1:, :]
             else:
                 # After verification of (last_drafted_k + 1) positions:

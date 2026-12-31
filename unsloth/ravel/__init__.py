@@ -31,6 +31,9 @@ from .triton_kernels import (
 from .sublinear_hf_cache import (
     RavelSublinearDynamicCache,
     build_ledger_sublinear_causal_mask,
+    folio_chunked_prefill,
+    folio_prefilled_generate_scope,
+    read_last_folio_kv_trace,
 )
 from .rmr_inference_bridge import (
     SharedRmrStore,
@@ -83,9 +86,21 @@ __all__ = [
     "triton_rmsnorm",
     "RavelSublinearDynamicCache",
     "build_ledger_sublinear_causal_mask",
+    "folio_chunked_prefill",
+    "folio_prefilled_generate_scope",
+    "read_last_folio_kv_trace",
     "SharedRmrStore",
     "RavelDualStreamInferenceController",
     "get_shared_rmr_store",
     "load_ravel_metadata",
     "read_last_pytorch_rmr_trace",
+    "UniversalOnlineEagleDrafter",
+    "SuffixNgramTrieDrafter",
+    "UniversalModelSpeculativeManager",
+    "UniversalHybridCandidateGenerator",
+    "universal_speculative_generate_scope",
+    "get_or_create_speculative_manager",
+    "release_speculative_manager",
+    "read_last_speculative_trace",
+    "find_compatible_gguf_draft",
 ]

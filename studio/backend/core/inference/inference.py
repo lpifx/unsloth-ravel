@@ -920,34 +920,45 @@ def _stoppable_prompt(model, events):
             hook.remove()
 
 
-def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict) -> None:
-    """Attach RAVEL O(S + W + C_max) KVM r_opt Sublinear KV Cache to standard Transformer generate()."""
+def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict):
+    """Attach Universal Folio SSD-Paged + KVM r_opt Sublinear KV Cache to ALL models (Standard + Hybrid)."""
+    import inspect
     import os
 
     try:
         setattr(model, "_ravel_last_sublinear_kv", False)
+        setattr(model, "_ravel_last_folio_kv_stats", None)
     except Exception:
         pass
     if os.environ.get("UNSLOTH_RAVEL_SUBLINEAR_KV", "1") == "0":
-        return
-    if "past_key_values" in kwargs and kwargs["past_key_values"] is not None:
-        return
+        return None
+    if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None:
+        return None
     if kwargs.get("use_cache") is False:
-        return
-    # Skip hybrid linear-recurrent architectures (e.g. Qwen3.5 GatedDeltaNet / Mamba) that use custom cache classes
-    mtype = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
-    if any(tag in mtype for tag in ("qwen3_5", "mamba", "jamba", "hybrid", "rwkv")):
-        return
+        return None
     try:
         from unsloth.ravel.sublinear_hf_cache import RavelSublinearDynamicCache
-        kwargs["past_key_values"] = RavelSublinearDynamicCache(
-            window_size=int(os.environ.get("RAVEL_KV_WINDOW", "256")),
-            sink_tokens=int(os.environ.get("RAVEL_KV_SINKS", "4")),
-            max_clusters=int(os.environ.get("RAVEL_KV_CLUSTERS", "64")),
+
+        cache_obj = RavelSublinearDynamicCache(
+            window_size=int(os.environ.get("RAVEL_KV_WINDOW", "512")),
+            sink_tokens=int(os.environ.get("RAVEL_KV_SINKS", "8")),
+            max_clusters=int(os.environ.get("RAVEL_KV_CLUSTERS", "96")),
+            config=getattr(model, "config", None),
+            enable_folio_ssd=os.environ.get("UNSLOTH_RAVEL_FOLIO_SSD", "1") != "0",
+            folio_fetch_pages=int(os.environ.get("RAVEL_FOLIO_FETCH_PAGES", "4")),
         )
+        # Use `cache` on transformers 5.x (avoids deprecation warning), fallback to `past_key_values` on 4.x
+        try:
+            prep_params = set(inspect.signature(model.prepare_inputs_for_generation).parameters.keys())
+        except Exception:
+            prep_params = set()
+        cache_kw = "cache" if "cache" in prep_params else "past_key_values"
+        kwargs[cache_kw] = cache_obj
         setattr(model, "_ravel_last_sublinear_kv", True)
-    except Exception:
-        pass
+        return cache_obj
+    except Exception as exc:
+        logger.debug(f"[RAVEL-FolioKV] Skipped sublinear cache attach for {type(model).__name__}: {exc}")
+        return None
 
 
 def _attach_ravel_rmr_controller(model_info: dict, model_path: str, model_name: str) -> None:
@@ -1009,13 +1020,74 @@ def _finalize_pending_speculative(model) -> Optional[dict]:
 
 
 def _generate_supported(model, generation_kwargs: dict):
+    import os
+    import time as _time
+
     kwargs = _supported_generate_kwargs(model, generation_kwargs)
-    _maybe_attach_ravel_sublinear_cache(model, kwargs)
+    folio_cache = _maybe_attach_ravel_sublinear_cache(model, kwargs)
     try:
         setattr(model, "_ravel_last_speculative_trace", None)
         setattr(model, "_ravel_pending_spec_finalize", None)
     except Exception:
         pass
+
+    prefilled_len = 0
+    _folio_prefill_scope = contextlib.nullcontext()
+    try:
+        from unsloth.ravel.sublinear_hf_cache import (
+            _write_folio_trace_atomic,
+            folio_chunked_prefill,
+            folio_prefilled_generate_scope,
+        )
+
+        # Automatic Folio Chunked Prefill on long text prompts (> chunk_size, e.g. 7.4k / 16k / 32k tokens)
+        # Caps peak prefill activation VRAM at ~O(chunk_size) (~120 MB) instead of O(L)/O(L^2) OOM on 4GB GPUs!
+        chunk_size = int(os.environ.get("RAVEL_FOLIO_PREFILL_CHUNK", "512"))
+        inp = kwargs.get("input_ids")
+        has_mm_raw = any(
+            kwargs.get(k) is not None
+            for k in ("inputs_embeds", "pixel_values", "pixel_values_videos", "input_features", "image_grid_thw")
+        )
+        if (
+            folio_cache is not None
+            and chunk_size > 0
+            and isinstance(inp, torch.Tensor)
+            and inp.ndim == 2
+            and inp.shape[0] == 1
+            and int(inp.shape[1]) > chunk_size
+            and not has_mm_raw
+            and (kwargs.get("num_beams") or 1) <= 1
+        ):
+            t_pf = _time.perf_counter()
+            prefilled_len = folio_chunked_prefill(
+                model,
+                inp,
+                folio_cache,
+                attention_mask=kwargs.get("attention_mask"),
+                position_ids=kwargs.get("position_ids"),
+                chunk_size=chunk_size,
+                stop_events=_stop_events(generation_kwargs),
+            )
+            if prefilled_len >= 2048 and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            logger.info(
+                f"[RAVEL-FolioKV] Chunked prefill done: tokens={prefilled_len}/{int(inp.shape[1])} "
+                f"chunks={folio_cache.chunked_prefill_chunks} chunk_size={chunk_size} "
+                f"dt={_time.perf_counter() - t_pf:.2f}s stats={folio_cache.stats()}"
+            )
+            if prefilled_len > 0:
+                _folio_prefill_scope = folio_prefilled_generate_scope(model, prefilled_len)
+    except Exception as pf_exc:
+        logger.warning(f"[RAVEL-FolioKV] Chunked prefill skipped ({pf_exc}); falling back to standard prefill.")
+        prefilled_len = 0
+        _folio_prefill_scope = contextlib.nullcontext()
+        # Reset cache if partial prefill failed so model.generate starts clean
+        if folio_cache is not None:
+            folio_cache.close()
+            kwargs.pop("cache", None)
+            kwargs.pop("past_key_values", None)
+            folio_cache = _maybe_attach_ravel_sublinear_cache(model, kwargs)
+
     try:
         from unsloth.ravel.universal_speculative import universal_speculative_generate_scope
 
@@ -1024,15 +1096,16 @@ def _generate_supported(model, generation_kwargs: dict):
             or getattr(getattr(model, "config", None), "_name_or_path", "")
             or type(model).__name__
         )
-        with universal_speculative_generate_scope(model, kwargs, model_name=str(model_tag)) as spec_holder:
-            with _stoppable_prompt(model, _stop_events(generation_kwargs)):
-                out = model.generate(**kwargs)
-            if spec_holder and spec_holder.get("gen") is not None:
-                try:
-                    setattr(model, "_ravel_pending_spec_finalize", (spec_holder["gen"], out))
-                except Exception:
-                    pass
-            return out
+        with _folio_prefill_scope:
+            with universal_speculative_generate_scope(model, kwargs, model_name=str(model_tag)) as spec_holder:
+                with _stoppable_prompt(model, _stop_events(generation_kwargs)):
+                    out = model.generate(**kwargs)
+                if spec_holder and spec_holder.get("gen") is not None:
+                    try:
+                        setattr(model, "_ravel_pending_spec_finalize", (spec_holder["gen"], out))
+                    except Exception:
+                        pass
+                return out
     except _GenerationHalted:
         streamer = generation_kwargs.get("streamer")
         matched = getattr(streamer, "matched", None)
@@ -1049,8 +1122,11 @@ def _generate_supported(model, generation_kwargs: dict):
             )
             kwargs.pop("prompt_lookup_num_tokens", None)
             try:
-                with _stoppable_prompt(model, _stop_events(generation_kwargs)):
-                    return model.generate(**kwargs)
+                from unsloth.ravel.sublinear_hf_cache import folio_prefilled_generate_scope
+
+                with folio_prefilled_generate_scope(model, prefilled_len):
+                    with _stoppable_prompt(model, _stop_events(generation_kwargs)):
+                        return model.generate(**kwargs)
             except _GenerationHalted:
                 streamer = generation_kwargs.get("streamer")
                 matched = getattr(streamer, "matched", None)
@@ -1059,6 +1135,27 @@ def _generate_supported(model, generation_kwargs: dict):
                     return prompt.new_tensor([prompt[0].tolist() + streamer.token_ids])
                 return None
         raise
+    finally:
+        if folio_cache is not None:
+            try:
+                f_stats = folio_cache.stats()
+                f_stats["timestamp"] = _time.time()
+                f_stats["model_name"] = str(
+                    getattr(model, "_ravel_model_name", None) or type(model).__name__
+                )
+                try:
+                    setattr(model, "_ravel_last_folio_kv_stats", f_stats)
+                except Exception:
+                    pass
+                from unsloth.ravel.sublinear_hf_cache import _write_folio_trace_atomic
+
+                _write_folio_trace_atomic(f_stats)
+            except Exception:
+                pass
+            try:
+                folio_cache.close()
+            except Exception:
+                pass
 
 
 def _refuse_without_generate(model, model_name: str) -> None:
@@ -2478,6 +2575,9 @@ class InferenceBackend:
                     f"drafter_steps={spec_t.get('drafter_online_steps')} "
                     f"drafter_loss={spec_t.get('drafter_ema_distill_loss')}"
                 )
+            folio_st = getattr(model_info.get("model"), "_ravel_last_folio_kv_stats", None)
+            if folio_st is not None and isinstance(self.last_generation_stats, dict):
+                self.last_generation_stats["folio_kv"] = folio_st
 
     def count_chat_tokens(
         self,
