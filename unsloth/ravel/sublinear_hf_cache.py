@@ -701,21 +701,23 @@ class RavelAntiLoopStoppingCriteria:
         seq = self._gen
         L = len(seq)
 
-        # 1. Exact short periodic cycle (period 1..16 repeating >= 4x consecutively)
-        max_short = min(16, L // 4)
-        for p in range(1, max_short + 1):
+        # 1. Exact short periodic cycle:
+        #    - period 1..3 repeating >= 4x (avoids false positives on `---` / `...`)
+        #    - period 4..16 repeating >= 3x (catches `"我的作业" -> "我的作业" -> "我的作业"` immediately!)
+        max_tiny = min(3, L // 4)
+        for p in range(1, max_tiny + 1):
             tail = seq[L - p : L]
             if (
                 seq[L - 2 * p : L - p] == tail
                 and seq[L - 3 * p : L - 2 * p] == tail
                 and seq[L - 4 * p : L - 3 * p] == tail
             ):
-                self.triggered_reason = f"exact_short_cycle(period={p}, repeats=4, gen_len={L})"
+                self.triggered_reason = f"exact_tiny_cycle(period={p}, repeats=4, gen_len={L})"
                 return True
 
-        # 2. Exact medium/long periodic cycle (period 17..max_period repeating >= 3x consecutively)
+        # 2. Exact medium/long periodic cycle (period 4..max_period repeating >= 3x consecutively)
         max_med = min(self.max_period, L // 3)
-        for p in range(17, max_med + 1):
+        for p in range(4, max_med + 1):
             tail = seq[L - p : L]
             if seq[L - 2 * p : L - p] == tail and seq[L - 3 * p : L - 2 * p] == tail:
                 self.triggered_reason = f"exact_block_cycle(period={p}, repeats=3, gen_len={L})"

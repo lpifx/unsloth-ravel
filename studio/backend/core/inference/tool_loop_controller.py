@@ -1196,9 +1196,11 @@ _SETTLED_RESULTS = 3
 _WAITED_S = 5.0
 POLL_TOOLS = _SANDBOX_TOOLS | {"background_task"}
 _TIMED_OUT = re.compile(r"^Execution timed out after \d+ seconds\.$", re.M)
-_SAME_FAILURES = 10
-_SAME_RESULTS = 200
-_SAME_ERRORS = 30
+# Tightened anti-loop thresholds so small/local models cannot spam failing or identical tool calls
+# (e.g. `web_search({}) -> "No query provided."` repeating 10-200x in one turn).
+_SAME_FAILURES = 3
+_SAME_RESULTS = 6
+_SAME_ERRORS = 4
 # An MCP tool that may change something is exempt; for Studio's own look-ups a short result counts too.
 _SAME_CONTENTS = 50
 _CONTENT_CHARS = 200
