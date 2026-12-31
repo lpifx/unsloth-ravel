@@ -940,7 +940,7 @@ def _maybe_attach_ravel_sublinear_cache(model, kwargs: dict):
         from unsloth.ravel.sublinear_hf_cache import RavelSublinearDynamicCache
 
         cache_obj = RavelSublinearDynamicCache(
-            window_size=int(os.environ.get("RAVEL_KV_WINDOW", "512")),
+            window_size=int(os.environ.get("RAVEL_KV_WINDOW", "1024")),
             sink_tokens=int(os.environ.get("RAVEL_KV_SINKS", "8")),
             max_clusters=int(os.environ.get("RAVEL_KV_CLUSTERS", "96")),
             config=getattr(model, "config", None),
@@ -1033,6 +1033,38 @@ def _generate_supported(model, generation_kwargs: dict):
 
     prefilled_len = 0
     _folio_prefill_scope = contextlib.nullcontext()
+    anti_loop_guard = None
+    try:
+        from transformers.generation.stopping_criteria import StoppingCriteria, StoppingCriteriaList
+        from unsloth.ravel.sublinear_hf_cache import RavelAntiLoopStoppingCriteria
+
+        inp_for_loop = kwargs.get("input_ids")
+        if (
+            os.environ.get("UNSLOTH_RAVEL_ANTI_LOOP", "1") != "0"
+            and isinstance(inp_for_loop, torch.Tensor)
+            and inp_for_loop.ndim == 2
+            and inp_for_loop.shape[0] == 1
+        ):
+            class _LoopStoppingCriteria(StoppingCriteria):
+                def __init__(self, inner: RavelAntiLoopStoppingCriteria):
+                    self.inner = inner
+
+                def __call__(self, input_ids, scores, **kw):
+                    hit = self.inner(input_ids, scores, **kw)
+                    if hit:
+                        logger.warning(f"[RAVEL-AntiLoop] Halted repetitive generation: {self.inner.triggered_reason}")
+                    return hit
+
+            anti_loop_guard = RavelAntiLoopStoppingCriteria(prompt_len=int(inp_for_loop.shape[1]))
+            existing_sc = kwargs.get("stopping_criteria")
+            if existing_sc is None:
+                kwargs["stopping_criteria"] = StoppingCriteriaList([_LoopStoppingCriteria(anti_loop_guard)])
+            else:
+                sc_list = list(existing_sc)
+                sc_list.append(_LoopStoppingCriteria(anti_loop_guard))
+                kwargs["stopping_criteria"] = StoppingCriteriaList(sc_list)
+    except Exception:
+        anti_loop_guard = None
     try:
         from unsloth.ravel.sublinear_hf_cache import (
             _write_folio_trace_atomic,
@@ -2499,9 +2531,11 @@ class InferenceBackend:
             messages, system_prompt, rmr_turn_info = ravel_ctrl.begin_turn(
                 messages, system_prompt
             )
-            # Mild anti-loop protection for retrofitted RAVEL dual-stream checkpoints when caller leaves default 1.0
+            # Mild anti-loop protection for retrofitted RAVEL dual-stream checkpoints when caller leaves defaults
             if ravel_ctrl.dual_stream_enabled and repetition_penalty == 1.0:
                 repetition_penalty = 1.08
+            if ravel_ctrl.dual_stream_enabled and presence_penalty == 0.0:
+                presence_penalty = 0.35
 
         _, formatted_prompt, markers, bos_probe = self._render_text_prompt(
             messages,

@@ -651,3 +651,92 @@ def folio_prefilled_generate_scope(model: torch.nn.Module, prefilled_len: int):
         yield
     finally:
         model.prepare_inputs_for_generation = orig_prepare
+
+
+class RavelAntiLoopStoppingCriteria:
+    """Fast O(new_tokens) universal anti-loop stopping criterion for ALL PyTorch models.
+
+    Inspects ONLY newly generated tokens (`input_ids[0, prompt_len:]`) and halts cleanly on:
+      1. Exact short periodic cycles (period 1..16 repeating >= 4x consecutively, e.g. `1+1=2`).
+      2. Exact medium/long periodic cycles (period 17..160 repeating >= 3x consecutively).
+      3. Near-identical structural/table block loops (any 10-token verbatim n-gram occurring at
+         >= 3 non-overlapping positions inside the same generated reply, e.g. repeating a Markdown
+         summary table under slightly renamed headings `结论` -> `最终答案` -> `总结`).
+    """
+
+    def __init__(
+        self,
+        prompt_len: int,
+        *,
+        ngram_size: int = 10,
+        max_ngram_repeats: int = 3,
+        max_period: int = 160,
+    ):
+        self.prompt_len = int(prompt_len)
+        self.ngram_size = max(6, int(ngram_size))
+        self.max_ngram_repeats = max(2, int(max_ngram_repeats))
+        self.max_period = max(32, int(max_period))
+        self._gen: List[int] = []
+        self._ngram_positions: Dict[Tuple[int, ...], List[int]] = {}
+        self._indexed_up_to: int = 0
+        self.triggered_reason: Optional[str] = None
+
+    def __call__(self, input_ids: torch.LongTensor, scores: Any = None, **kwargs: Any) -> bool:
+        if input_ids is None or input_ids.ndim != 2 or input_ids.shape[0] != 1:
+            return False
+        total_len = int(input_ids.shape[1])
+        gen_len = total_len - self.prompt_len
+        if gen_len < 12:
+            return False
+
+        # O(new_tokens) incremental sync from GPU -> CPU
+        if gen_len > len(self._gen):
+            start = self.prompt_len + len(self._gen)
+            self._gen.extend(input_ids[0, start:total_len].detach().cpu().tolist())
+        elif gen_len < len(self._gen):
+            self._gen = input_ids[0, self.prompt_len : total_len].detach().cpu().tolist()
+            self._ngram_positions.clear()
+            self._indexed_up_to = 0
+
+        seq = self._gen
+        L = len(seq)
+
+        # 1. Exact short periodic cycle (period 1..16 repeating >= 4x consecutively)
+        max_short = min(16, L // 4)
+        for p in range(1, max_short + 1):
+            tail = seq[L - p : L]
+            if (
+                seq[L - 2 * p : L - p] == tail
+                and seq[L - 3 * p : L - 2 * p] == tail
+                and seq[L - 4 * p : L - 3 * p] == tail
+            ):
+                self.triggered_reason = f"exact_short_cycle(period={p}, repeats=4, gen_len={L})"
+                return True
+
+        # 2. Exact medium/long periodic cycle (period 17..max_period repeating >= 3x consecutively)
+        max_med = min(self.max_period, L // 3)
+        for p in range(17, max_med + 1):
+            tail = seq[L - p : L]
+            if seq[L - 2 * p : L - p] == tail and seq[L - 3 * p : L - 2 * p] == tail:
+                self.triggered_reason = f"exact_block_cycle(period={p}, repeats=3, gen_len={L})"
+                return True
+
+        # 3. Structural / table block repeat: any N-gram occurring >= 3 non-overlapping times in generated reply
+        n = self.ngram_size
+        if L >= n * self.max_ngram_repeats:
+            end_i = L - n + 1
+            for i in range(self._indexed_up_to, end_i):
+                key = tuple(seq[i : i + n])
+                pos_list = self._ngram_positions.get(key)
+                if pos_list is None:
+                    self._ngram_positions[key] = [i]
+                elif i - pos_list[-1] >= n:
+                    pos_list.append(i)
+                    if len(pos_list) >= self.max_ngram_repeats:
+                        self.triggered_reason = (
+                            f"structural_ngram_loop(n={n}, count={len(pos_list)}, gen_len={L})"
+                        )
+                        return True
+            self._indexed_up_to = end_i
+
+        return False
