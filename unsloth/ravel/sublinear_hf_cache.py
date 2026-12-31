@@ -101,6 +101,50 @@ class RavelSublinearDynamicCache(DynamicCache):
             return self._logical_seq_len[layer_idx]
         return super().get_seq_length(layer_idx)
 
+    def crop(self, max_length: int) -> None:
+        """Speculative-decoding-safe crop supporting transformers 5.x relative (`<= 0`) and legacy (`> 0`) APIs.
+
+        In transformers 5.x, `_assisted_decoding` calls `cache.crop(-number_of_tokens_to_crop)`:
+          - `max_length == 0`: remove 0 tokens (MUST NOT wipe the cache!)
+          - `max_length < 0`: remove `abs(max_length)` tokens from the uncompressed tail
+        Legacy transformers 4.x callers pass `max_length > 0` as the desired absolute length.
+        """
+        n = int(max_length)
+        if n == 0:
+            # In transformers 5.x, crop(0) means "remove 0 tokens" (e.g. all draft tokens accepted).
+            try:
+                super().crop(0)
+            except Exception:
+                pass
+            return
+
+        if n < 0:
+            drop = abs(n)
+            for layer_idx in list(self._logical_seq_len.keys()):
+                self._logical_seq_len[layer_idx] = max(0, self._logical_seq_len[layer_idx] - drop)
+            super().crop(-drop)
+            return
+
+        # Legacy positive absolute-length path (transformers 4.x compatibility)
+        for layer_idx in list(self._logical_seq_len.keys()):
+            logical = self._logical_seq_len[layer_idx]
+            if n < logical:
+                drop = logical - n
+                self._logical_seq_len[layer_idx] = n
+                if hasattr(self, "layers") and layer_idx < len(self.layers):
+                    layer = self.layers[layer_idx]
+                    if getattr(layer, "keys", None) is not None and layer.keys.shape[-2] >= drop:
+                        keep = layer.keys.shape[-2] - drop
+                        layer.keys = layer.keys[..., :keep, :].contiguous()
+                        layer.values = layer.values[..., :keep, :].contiguous()
+                elif hasattr(self, "key_cache") and layer_idx < len(self.key_cache):
+                    if self.key_cache[layer_idx].shape[-2] >= drop:
+                        keep = self.key_cache[layer_idx].shape[-2] - drop
+                        self.key_cache[layer_idx] = self.key_cache[layer_idx][..., :keep, :].contiguous()
+                        self.value_cache[layer_idx] = self.value_cache[layer_idx][..., :keep, :].contiguous()
+        if not self._logical_seq_len:
+            super().crop(n)
+
     def _compress_middle_kv(
         self,
         k_mid: torch.Tensor,

@@ -45,6 +45,17 @@ from .paths import (
     get_llama_server_path,
     get_rmr_db_path,
 )
+from .universal_speculative import (
+    UniversalOnlineEagleDrafter,
+    SuffixNgramTrieDrafter,
+    UniversalModelSpeculativeManager,
+    UniversalHybridCandidateGenerator,
+    universal_speculative_generate_scope,
+    get_or_create_speculative_manager,
+    release_speculative_manager,
+    read_last_speculative_trace,
+    find_compatible_gguf_draft,
+)
 
 __all__ = [
     "RavelBlackboardConfig",

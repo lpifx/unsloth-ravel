@@ -23801,10 +23801,12 @@ class LlamaCppBackend:
         binary_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 
         # Prefer modded RAVEL/RMR-0.4/Ledger/Folio llama-server when built locally
-        _ravel_candidates = [
-            os.environ.get("UNSLOTH_RAVEL_LLAMA_SERVER", ""),
-            "/media/data/RMR-newAI/llama.cpp/build/bin/llama-server",
-        ]
+        _ravel_candidates = [os.environ.get("UNSLOTH_RAVEL_LLAMA_SERVER", "")]
+        try:
+            from unsloth.ravel.paths import get_llama_server_path
+            _ravel_candidates.append(str(get_llama_server_path()))
+        except Exception:
+            pass
         for _rc in _ravel_candidates:
             if _rc:
                 _rp = Path(_rc)
@@ -64620,8 +64622,35 @@ class LlamaCppBackend:
                     "auto-disabling speculative decoding."
                 )
         else:
-            flags.append("--spec-default")
-            self._speculative_type = "default"
+            # Universal automatic speculative decoding for ALL GGUF models:
+            # 1) Auto-match a compatible smaller local GGUF draft model (same arch + vocab) if present
+            # 2) Otherwise enable zero-VRAM lossless `ngram-mod` automatically across every GGUF!
+            _univ_spec_on = os.environ.get("UNSLOTH_RAVEL_SPECULATIVE", "1") != "0"
+            _matched_draft = None
+            if _univ_spec_on:
+                try:
+                    from unsloth.ravel.universal_speculative import find_compatible_gguf_draft
+
+                    _matched_draft = find_compatible_gguf_draft(model_path)
+                except Exception:
+                    _matched_draft = None
+            if _matched_draft and caps.get("supports_ngram_mod"):
+                ngram_knobs = _build_ngram_mod_flags(caps)
+                n_max_flag = caps.get("spec_draft_n_max_flag") or "--spec-draft-n-max"
+                flags.extend([
+                    "--spec-type", "ngram-mod,draft-simple",
+                    "--model-draft", _matched_draft,
+                    str(n_max_flag), str(int(spec_draft_n_max or 6)),
+                ])
+                flags.extend(ngram_knobs)
+                self._speculative_type = "ngram-mod,draft-simple"
+                logger.info(f"Auto universal spec decoding: ngram-mod + matched draft model {_matched_draft}")
+            elif _univ_spec_on and caps.get("supports_ngram_mod"):
+                logger.info("Auto universal spec decoding: enabling zero-VRAM lossless ngram-mod for GGUF.")
+                _emit_ngram_mod()
+            else:
+                flags.append("--spec-default")
+                self._speculative_type = "default"
         return flags
 
     def adopt_load_intent_if_matched(self, intent: GgufLoadIntent) -> bool:

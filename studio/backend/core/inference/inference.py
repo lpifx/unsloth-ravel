@@ -972,6 +972,10 @@ def _attach_ravel_rmr_controller(model_info: dict, model_path: str, model_name: 
         )
         model_info["ravel_controller"] = ctrl
         model_info["ravel_metadata"] = ctrl.metadata
+        try:
+            setattr(model, "_ravel_model_name", model_name)
+        except Exception:
+            pass
         logger.info(
             f"[RAVEL+RMR-0.4] Attached PyTorch inference controller to '{model_name}': "
             f"dual_stream={ctrl.dual_stream_enabled} (gamma={ctrl.rev_gamma}), "
@@ -981,12 +985,54 @@ def _attach_ravel_rmr_controller(model_info: dict, model_path: str, model_name: 
         logger.warning(f"[RAVEL+RMR-0.4] Failed to attach PyTorch controller to '{model_name}': {exc}")
 
 
+def _finalize_pending_speculative(model) -> Optional[dict]:
+    """Runs deferred end-of-turn EAGLE distillation & checkpoint save AFTER generation timing ends."""
+    if model is None:
+        return None
+    pending = getattr(model, "_ravel_pending_spec_finalize", None)
+    if pending is not None:
+        try:
+            setattr(model, "_ravel_pending_spec_finalize", None)
+        except Exception:
+            pass
+        gen_obj, seq_out = pending
+        try:
+            spec_trace = gen_obj.finalize_turn(seq_out if isinstance(seq_out, torch.Tensor) else None)
+            try:
+                setattr(model, "_ravel_last_speculative_trace", spec_trace)
+            except Exception:
+                pass
+            return spec_trace
+        except Exception as exc:
+            logger.debug(f"[RAVEL-Spec] finalize_turn skipped: {exc}")
+    return getattr(model, "_ravel_last_speculative_trace", None)
+
+
 def _generate_supported(model, generation_kwargs: dict):
     kwargs = _supported_generate_kwargs(model, generation_kwargs)
     _maybe_attach_ravel_sublinear_cache(model, kwargs)
     try:
-        with _stoppable_prompt(model, _stop_events(generation_kwargs)):
-            return model.generate(**kwargs)
+        setattr(model, "_ravel_last_speculative_trace", None)
+        setattr(model, "_ravel_pending_spec_finalize", None)
+    except Exception:
+        pass
+    try:
+        from unsloth.ravel.universal_speculative import universal_speculative_generate_scope
+
+        model_tag = (
+            getattr(model, "_ravel_model_name", None)
+            or getattr(getattr(model, "config", None), "_name_or_path", "")
+            or type(model).__name__
+        )
+        with universal_speculative_generate_scope(model, kwargs, model_name=str(model_tag)) as spec_holder:
+            with _stoppable_prompt(model, _stop_events(generation_kwargs)):
+                out = model.generate(**kwargs)
+            if spec_holder and spec_holder.get("gen") is not None:
+                try:
+                    setattr(model, "_ravel_pending_spec_finalize", (spec_holder["gen"], out))
+                except Exception:
+                    pass
+            return out
     except _GenerationHalted:
         streamer = generation_kwargs.get("streamer")
         matched = getattr(streamer, "matched", None)
@@ -994,6 +1040,25 @@ def _generate_supported(model, generation_kwargs: dict):
         if matched is not None and matched.is_set() and prompt is not None:
             return prompt.new_tensor([prompt[0].tolist() + streamer.token_ids])
         return None
+    except Exception as spec_exc:
+        if "prompt_lookup_num_tokens" in kwargs and any(
+            k in str(spec_exc).lower() for k in ("crop", "assisted", "candidate", "prompt_lookup")
+        ):
+            logger.warning(
+                f"[RAVEL-Spec] Falling back to standard generate for {type(model).__name__}: {spec_exc}"
+            )
+            kwargs.pop("prompt_lookup_num_tokens", None)
+            try:
+                with _stoppable_prompt(model, _stop_events(generation_kwargs)):
+                    return model.generate(**kwargs)
+            except _GenerationHalted:
+                streamer = generation_kwargs.get("streamer")
+                matched = getattr(streamer, "matched", None)
+                prompt = generation_kwargs.get("input_ids")
+                if matched is not None and matched.is_set() and prompt is not None:
+                    return prompt.new_tensor([prompt[0].tolist() + streamer.token_ids])
+                return None
+        raise
 
 
 def _refuse_without_generate(model, model_name: str) -> None:
@@ -1809,6 +1874,13 @@ class InferenceBackend:
                     except Exception:
                         pass
                 model = self.models[model_name].get("model")
+                if model is not None:
+                    try:
+                        from unsloth.ravel.universal_speculative import release_speculative_manager
+
+                        release_speculative_manager(model)
+                    except Exception:
+                        pass
                 del self.models[model_name]
                 if not process_exiting:
                     _release_decode_graphs(model, getattr(self, "_generation_lock", None))
@@ -2311,6 +2383,9 @@ class InferenceBackend:
                         )
                         if isinstance(self.last_generation_stats, dict):
                             self.last_generation_stats["ravel_rmr"] = trace
+                    spec_t = _finalize_pending_speculative(model_info.get("model"))
+                    if spec_t is not None and isinstance(self.last_generation_stats, dict):
+                        self.last_generation_stats["speculative"] = spec_t
                 return
             else:
                 logger.warning(
@@ -2390,6 +2465,19 @@ class InferenceBackend:
                 )
                 if isinstance(self.last_generation_stats, dict):
                     self.last_generation_stats["ravel_rmr"] = trace
+            spec_t = _finalize_pending_speculative(model_info.get("model"))
+            if spec_t is not None:
+                if isinstance(self.last_generation_stats, dict):
+                    self.last_generation_stats["speculative"] = spec_t
+                logger.info(
+                    f"[RAVEL-Spec] model={self.active_model_name} "
+                    f"accepted={spec_t.get('total_accepted')}/{spec_t.get('total_drafted')} "
+                    f"(ngram={spec_t.get('ngram_accepted')}/{spec_t.get('ngram_drafted')}, "
+                    f"neural={spec_t.get('neural_accepted')}/{spec_t.get('neural_drafted')}) "
+                    f"tok/step={spec_t.get('mean_tokens_per_step')} "
+                    f"drafter_steps={spec_t.get('drafter_online_steps')} "
+                    f"drafter_loss={spec_t.get('drafter_ema_distill_loss')}"
+                )
 
     def count_chat_tokens(
         self,

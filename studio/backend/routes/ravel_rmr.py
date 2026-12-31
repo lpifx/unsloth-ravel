@@ -314,7 +314,7 @@ async def ravel_steer_chat(req: LiveSteerChatRequest) -> Dict[str, Any]:
 async def ravel_status() -> Dict[str, Any]:
     import httpx
     import torch
-    from unsloth.ravel import HAS_LEDGER_TRITON, measure_vram_mb, read_last_pytorch_rmr_trace
+    from unsloth.ravel import HAS_LEDGER_TRITON, measure_vram_mb, read_last_pytorch_rmr_trace, read_last_speculative_trace
 
     rmr_stats: Dict[str, Any] = {}
     rmr_ready = False
@@ -349,6 +349,7 @@ async def ravel_status() -> Dict[str, Any]:
         "rmr_db_path": _RMR_DB_PATH,
         "rmr_stats": rmr_stats,
         "pytorch_last_turn": read_last_pytorch_rmr_trace(),
+        "speculative_last_turn": read_last_speculative_trace(),
         "modded_llama_server": {"path": str(_MODDED_LLAMA_SERVER), "exists": _MODDED_LLAMA_SERVER.is_file()},
         "active_jobs": len([j for j in _train_jobs.values() if j.get("status") == "running"]),
     }
