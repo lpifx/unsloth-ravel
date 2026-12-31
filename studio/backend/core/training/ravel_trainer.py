@@ -539,10 +539,14 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             status_message=f"启动 RAVEL 双流可逆全参显存对齐训练 (γ={rev_gamma}, 推理基线 {infer_vram_mb:.0f} MB, 共 {max_steps} 步)...",
         )
 
-        # Pre-tokenize dataset samples and perform strict disjoint 90/10 Train / Val split!
+        # Pre-tokenize dataset samples (always ensure EOS termination so chat stop-tokens never degrade!)
+        eos_tok = getattr(tokenizer, "eos_token", None) or ""
         token_samples: List[torch.Tensor] = []
         for txt in texts:
-            ids = tokenizer(txt, truncation=True, max_length=min(max_seq_length, 384), return_tensors="pt").input_ids
+            t_str = txt
+            if eos_tok and eos_tok not in t_str[-32:]:
+                t_str = t_str + eos_tok
+            ids = tokenizer(t_str, truncation=True, max_length=min(max_seq_length, 384), return_tensors="pt").input_ids
             if ids.shape[1] >= 8:
                 token_samples.append(ids)
         if not token_samples:

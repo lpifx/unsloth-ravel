@@ -2327,6 +2327,9 @@ class InferenceBackend:
             messages, system_prompt, rmr_turn_info = ravel_ctrl.begin_turn(
                 messages, system_prompt
             )
+            # Mild anti-loop protection for retrofitted RAVEL dual-stream checkpoints when caller leaves default 1.0
+            if ravel_ctrl.dual_stream_enabled and repetition_penalty == 1.0:
+                repetition_penalty = 1.08
 
         _, formatted_prompt, markers, bos_probe = self._render_text_prompt(
             messages,

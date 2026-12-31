@@ -222,10 +222,21 @@ class SharedRmrStore:
         if not u_clean or u_clean.lower() in _GREETING_ONLY:
             return {"committed": False, "reason": "trivial_greeting"}
 
+        # Never memorize raw tool-call XML or Studio attachment wrapper dumps (prevents L2 self-poisoning!)
+        if any(tag in a_clean for tag in ("<tool_call>", "</tool_call>", "<function=")):
+            return {"committed": False, "reason": "tool_call_output"}
+        if any(tag in u_clean for tag in ("<pasted_text", ".unsloth_attachments/")):
+            # Still allow explicit L1 user facts outside pasted attachments, but never raw attachment dumps
+            if not any(pat in u_clean.lower() for pat in _EXPLICIT_MEMORY_PATTERNS):
+                return {"committed": False, "reason": "attachment_dump"}
+
         lowered = u_clean.lower()
         is_explicit_l1 = any(pat in lowered for pat in _EXPLICIT_MEMORY_PATTERNS)
 
         if not is_explicit_l1:
+            # Strict RMR-0.4 safety: unverified L2 dialogue auto-write is opt-in only (prevents model self-poisoning!)
+            if os.environ.get("RAVEL_RMR_AUTO_WRITE_L2", "0") != "1":
+                return {"committed": False, "reason": "l2_autowrite_disabled"}
             if cbr_injected:
                 return {"committed": False, "reason": "recalled_from_rmr"}
             if len(u_clean) < 20 or len(a_clean) < 32:
@@ -695,9 +706,21 @@ class RavelDualStreamInferenceController:
                 turn_info["bridge_gamma"] = bridge_gamma
 
             # Phase 1 Text CBR + optional NEED_VERIFY injection (matching server-context.cpp)
+            # Strict authority filter: NEVER inject unverified L2 model outputs as "Verified CBR Memory"!
+            has_trusted_hit = any(int(h.get("authority", 2)) <= 1 for h in hits)
             injected_parts: List[str] = []
-            if cbr_context:
-                injected_parts.append(cbr_context)
+            if cbr_context and has_trusted_hit:
+                # Filter out any L2 case blocks if mixed with L0/L1 hits
+                filtered_lines: List[str] = []
+                skip_case = False
+                for line in cbr_context.splitlines():
+                    if line.startswith("- Case #"):
+                        skip_case = "auth=L2" in line
+                    if not skip_case:
+                        filtered_lines.append(line)
+                cleaned_cbr = "\n".join(filtered_lines).strip()
+                if cleaned_cbr and "- Case #" in cleaned_cbr:
+                    injected_parts.append(cleaned_cbr)
             if need_verify and os.environ.get("RAVEL_RMR_WARN_VERIFY", "0") == "1":
                 injected_parts.append(
                     f"[RMR-0.4 NEED_VERIFY] Memory uncertainty is high (sigma={weighted_sigma:.4f}, "
