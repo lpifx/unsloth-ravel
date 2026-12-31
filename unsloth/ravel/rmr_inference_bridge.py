@@ -38,9 +38,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-_DEFAULT_RMR_DB = "/media/data/RMR-newAI/rmr_store/default_rmr"
-_DEFAULT_TRACE_PATH = "/media/data/RMR-newAI/rmr_store/last_pytorch_rmr_trace.json"
-_LIBRMR_PY_DIR = Path("/media/data/RMR-newAI/librmr/python")
+from .paths import get_librmr_py_dir, get_rmr_db_path
+
+_LIBRMR_PY_DIR = get_librmr_py_dir()
 
 _EXPLICIT_MEMORY_PATTERNS = (
     "记住",
@@ -78,11 +78,7 @@ _GREETING_ONLY = {
 
 def resolve_rmr_db_path() -> str:
     """Shared RMR DB path across Studio PyTorch inference, GGUF llama-server, and /api/ravel/rmr."""
-    return (
-        os.environ.get("LLAMA_RMR_DB")
-        or os.environ.get("STUDIO_RMR_DB")
-        or _DEFAULT_RMR_DB
-    )
+    return get_rmr_db_path()
 
 
 def resolve_trace_path() -> Path:

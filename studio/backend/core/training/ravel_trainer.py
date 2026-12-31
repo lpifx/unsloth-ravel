@@ -22,9 +22,11 @@ Capabilities:
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -35,11 +37,46 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
-_REPO_ROOT = Path("/media/data/RMR-newAI")
-_LLAMA_CONVERT = _REPO_ROOT / "llama.cpp" / "convert_hf_to_gguf.py"
-_LLAMA_QUANTIZE = _REPO_ROOT / "llama.cpp" / "build" / "bin" / "llama-quantize"
+from unsloth.ravel.paths import (
+    get_llama_convert_path,
+    get_llama_cpp_dir,
+    get_llama_quantize_path,
+    get_runs_dir,
+    get_workspace_root,
+)
+
+_REPO_ROOT = get_workspace_root()
+_LLAMA_CONVERT = get_llama_convert_path()
+_LLAMA_QUANTIZE = get_llama_quantize_path()
+
+
+def _cosine_lr(base_lr: float, step: int, total_steps: int, min_ratio: float = 0.1) -> float:
+    """Linear warmup (10% of steps, min 2) followed by cosine decay to min_ratio * base_lr."""
+    if total_steps <= 1:
+        return base_lr
+    warmup = max(2, min(total_steps // 10, 20))
+    if step <= warmup:
+        return base_lr * (step / float(warmup))
+    progress = min(1.0, (step - warmup) / float(max(1, total_steps - warmup)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (min_ratio + (1.0 - min_ratio) * cosine)
+
+
+def _split_train_val(samples: List[Any], val_ratio: float = 0.1, seed: int = 42) -> Tuple[List[Any], List[Any]]:
+    """Deterministic disjoint train/validation split (never overlaps!)."""
+    n = len(samples)
+    if n < 3:
+        return list(samples), []
+    rng = random.Random(seed)
+    idx = list(range(n))
+    rng.shuffle(idx)
+    n_val = max(1, min(32, int(round(n * val_ratio))))
+    if n - n_val < 2:
+        n_val = 1
+    val_set = [samples[i] for i in idx[:n_val]]
+    train_set = [samples[i] for i in idx[n_val:]]
+    return train_set, val_set
 
 
 def _send(event_queue: Any, event_type: str, **kwargs: Any) -> None:
@@ -240,14 +277,14 @@ def _resolve_output_dir(config: Dict[str, Any], model_name: str) -> Path:
     return p
 
 
-def _make_invertible_dual_stream_forward(layer: nn.Module, rev_gamma: float = 0.75):
+def _make_invertible_dual_stream_forward(layer: nn.Module, rev_gamma: float = 0.75, rev_alpha: float = 1.0):
     """Wraps a Transformer / Hybrid (Qwen2/Qwen3/Qwen3.5 GatedDeltaNet/Llama/Mistral) decoder layer
-    in TRUE Invertible Affine Dual-Stream RAVEL coupling:
-       y1 = (1 - gamma) * x1 + gamma * x2 + Mixer(Norm(x2))
-       y2 = (1 - gamma) * x2 + gamma * y1 + FFN(Norm(y1))
+    using TRUE O(1)-activation reversible backward from `unsloth.ravel.reversible`:
+       y1 = (1 - gamma) * x1 + gamma * x2 + alpha * Mixer(Norm(x2))
+       y2 = (1 - gamma) * x2 + gamma * y1 + alpha * FFN(Norm(y1))
     Algebraically 100% invertible (det = (1 - gamma)^2 != 0), matching `src/models/ravel.cpp`!
     """
-    import inspect
+    from unsloth.ravel.reversible import reversible_hf_dual_layer_apply
 
     has_linear = hasattr(layer, "linear_attn")
     has_self = hasattr(layer, "self_attn")
@@ -255,37 +292,50 @@ def _make_invertible_dual_stream_forward(layer: nn.Module, rev_gamma: float = 0.
     mixer_params = set(inspect.signature(mixer.forward).parameters.keys()) if mixer is not None else set()
 
     def _dual_block(x1, x2, attention_mask, position_ids, position_embeddings):
-        h_attn_in = layer.input_layernorm(x2)
-        if mixer is not None:
-            kw: Dict[str, Any] = {"hidden_states": h_attn_in}
-            if "attention_mask" in mixer_params:
-                kw["attention_mask"] = attention_mask
-            if "position_ids" in mixer_params:
-                kw["position_ids"] = position_ids
-            if "position_embeddings" in mixer_params:
-                kw["position_embeddings"] = position_embeddings
-            if "use_cache" in mixer_params:
-                kw["use_cache"] = False
-            attn_out = mixer(**kw)
-            attn_delta = attn_out[0] if isinstance(attn_out, tuple) else attn_out
-        else:
-            attn_delta = torch.zeros_like(x2)
-        y1 = (1.0 - rev_gamma) * x1 + rev_gamma * x2 + attn_delta
-        h_ffn_in = layer.post_attention_layernorm(y1)
-        ffn_delta = layer.mlp(h_ffn_in)
-        y2 = (1.0 - rev_gamma) * x2 + rev_gamma * y1 + ffn_delta
-        return y1, y2
+        return reversible_hf_dual_layer_apply(
+            x1,
+            x2,
+            layer=layer,
+            mixer=mixer,
+            mixer_params=mixer_params,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            rev_gamma=rev_gamma,
+            rev_alpha=rev_alpha,
+        )
     return _dual_block
 
 
+def _verify_ravel_gguf_header(gguf_path: Path, expected_gamma: float) -> None:
+    """Fail-fast header integrity verification: ensures exported GGUF is truly `general.architecture='ravel'`."""
+    import gguf
+
+    reader = gguf.GGUFReader(str(gguf_path))
+    arch_f = reader.fields.get("general.architecture")
+    if arch_f is None:
+        raise RuntimeError(f"Exported GGUF missing general.architecture: {gguf_path}")
+    arch = str(arch_f.contents())
+    if arch != "ravel":
+        raise RuntimeError(f"Exported GGUF has architecture={arch!r}, expected 'ravel': {gguf_path}")
+    g_f = reader.fields.get("ravel.rev_gamma")
+    if g_f is None or abs(float(g_f.contents()) - float(expected_gamma)) > 1e-4:
+        raise RuntimeError(
+            f"Exported GGUF ravel.rev_gamma mismatch (got {g_f.contents() if g_f else None}, expected {expected_gamma})"
+        )
+
+
 def _export_native_ravel_gguf_from_hf(hf_dir: Path, out_dir: Path, rev_gamma: float = 0.75) -> Optional[Path]:
-    """Converts trained HF checkpoint -> TRUE `general.architecture = 'ravel'` Q4_K_M GGUF!"""
+    """Converts trained HF checkpoint -> verified `general.architecture = 'ravel'` Q4_K_M GGUF!
+    Fail-fast: NEVER silently falls back to an unpatched non-RAVEL GGUF if metadata conversion fails.
+    """
     if not _LLAMA_CONVERT.exists() or not _LLAMA_QUANTIZE.exists():
         return None
     f16_gguf = out_dir / "ravel-f16.gguf"
+    patched_f16 = out_dir / "ravel-native-f16.gguf"
     q4_gguf = out_dir / "ravel-q4_k_m.gguf"
     env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = f"{_REPO_ROOT / 'llama.cpp' / 'build' / 'bin'}:{env.get('LD_LIBRARY_PATH', '')}"
+    env["LD_LIBRARY_PATH"] = f"{get_llama_cpp_dir() / 'build' / 'bin'}:{env.get('LD_LIBRARY_PATH', '')}"
 
     # 1. Convert HF -> F16 GGUF
     r1 = subprocess.run(
@@ -293,20 +343,19 @@ def _export_native_ravel_gguf_from_hf(hf_dir: Path, out_dir: Path, rev_gamma: fl
         capture_output=True, text=True, env=env, timeout=600,
     )
     if r1.returncode != 0 or not f16_gguf.exists():
-        return None
+        f16_gguf.unlink(missing_ok=True)
+        raise RuntimeError(f"convert_hf_to_gguf.py failed (rc={r1.returncode}): {r1.stderr[-400:]}")
 
-    # 2. Patch GGUF metadata to native `general.architecture = "ravel"` + `ravel.rev_gamma = 0.75`
+    # 2. Patch GGUF metadata to native `general.architecture = "ravel"` + `ravel.rev_gamma` (FAIL-FAST!)
     try:
         import gguf
         reader = gguf.GGUFReader(str(f16_gguf))
-        patched_f16 = out_dir / "ravel-native-f16.gguf"
         writer = gguf.GGUFWriter(str(patched_f16), arch="ravel")
         skip_keys = {"general.architecture", "GGUF.version", "GGUF.tensor_count", "GGUF.kv_count"}
         for k, field in reader.fields.items():
             if k in skip_keys or k.startswith("GGUF."):
                 continue
-            new_k = "ravel." + k.split(".", 1)[1] if k.startswith("qwen2.") or k.startswith("llama.") else k
-            # Copy metadata values cleanly
+            new_k = "ravel." + k.split(".", 1)[1] if k.startswith(("qwen2.", "qwen3.", "llama.", "mistral.")) else k
             val = field.contents()
             ft = field.types[0]
             if ft == gguf.GGUFValueType.STRING:
@@ -343,18 +392,24 @@ def _export_native_ravel_gguf_from_hf(hf_dir: Path, out_dir: Path, rev_gamma: fl
         writer.write_tensors_to_file()
         writer.close()
         f16_gguf.unlink(missing_ok=True)
-    except Exception:
-        patched_f16 = f16_gguf
+    except Exception as exc:
+        f16_gguf.unlink(missing_ok=True)
+        patched_f16.unlink(missing_ok=True)
+        raise RuntimeError(f"Failed to rewrite GGUF to native LLM_ARCH_RAVEL: {exc}") from exc
 
-    # 3. Quantize to Q4_K_M using our modded llama-quantize
+    # 3. Quantize to Q4_K_M using our modded llama-quantize & verify header!
     r2 = subprocess.run(
         [str(_LLAMA_QUANTIZE), str(patched_f16), str(q4_gguf), "Q4_K_M"],
         capture_output=True, text=True, env=env, timeout=600,
     )
     if r2.returncode == 0 and q4_gguf.exists():
         patched_f16.unlink(missing_ok=True)
+        _verify_ravel_gguf_header(q4_gguf, expected_gamma=rev_gamma)
         return q4_gguf
-    return patched_f16 if patched_f16.exists() else None
+    if patched_f16.exists():
+        _verify_ravel_gguf_header(patched_f16, expected_gamma=rev_gamma)
+        return patched_f16
+    raise RuntimeError(f"llama-quantize failed (rc={r2.returncode}): {r2.stderr[-400:]}")
 
 
 def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict[str, Any]) -> None:
@@ -369,12 +424,12 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             cand_snaps = sorted([p for p in snaps.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
             if cand_snaps:
                 model_local_path = str(cand_snaps[0])
-    max_steps = int(config.get("max_steps") or 30)
+    max_steps = int(config.get("max_steps") or 100)
     if max_steps <= 0:
-        max_steps = 30
+        max_steps = 100
     max_seq_length = min(int(config.get("max_seq_length") or 512), 1024)
     lr = float(config.get("learning_rate") or 5e-5)
-    rev_gamma = 0.75
+    rev_gamma = float(config.get("rev_gamma") or 0.75)
 
     out_dir = _resolve_output_dir(config, model_name or "ravel-model")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -408,11 +463,11 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             if sib.exists():
                 load_target = str(sib)
         elif Path(load_target).is_dir() and not (Path(load_target) / "config.json").exists():
-            cand = _REPO_ROOT / "runs" / "native_ravel_1.5b" / "merged_fp16"
+            cand = get_runs_dir() / "native_ravel_1.5b" / "merged_fp16"
             if "ravel" in lowered and cand.exists():
                 load_target = str(cand)
         if not Path(load_target).exists():
-            cand = _REPO_ROOT / "runs" / "native_ravel_1.5b" / "merged_fp16"
+            cand = get_runs_dir() / "native_ravel_1.5b" / "merged_fp16"
             if "ravel" in lowered and cand.exists():
                 load_target = str(cand)
 
@@ -484,7 +539,7 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
             status_message=f"启动 RAVEL 双流可逆全参显存对齐训练 (γ={rev_gamma}, 推理基线 {infer_vram_mb:.0f} MB, 共 {max_steps} 步)...",
         )
 
-        # Pre-tokenize dataset samples
+        # Pre-tokenize dataset samples and perform strict disjoint 90/10 Train / Val split!
         token_samples: List[torch.Tensor] = []
         for txt in texts:
             ids = tokenizer(txt, truncation=True, max_length=min(max_seq_length, 384), return_tensors="pt").input_ids
@@ -492,6 +547,63 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
                 token_samples.append(ids)
         if not token_samples:
             raise ValueError("Tokenized dataset is empty.")
+
+        train_samples, val_samples = _split_train_val(token_samples, val_ratio=0.1, seed=42)
+        base_lr = opt.lr
+        eval_interval = max(10, max_steps // 5)
+
+        def _forward_dual_loss(ids_tensor: torch.Tensor) -> Tuple[torch.Tensor, float]:
+            B, T = ids_tensor.shape
+            h = backbone.embed_tokens(ids_tensor)
+            pos_ids = torch.arange(T, device=device).unsqueeze(0)
+            pos_emb = backbone.rotary_emb(h, pos_ids)
+            sublinear_mask, kv_active_ratio = build_ledger_sublinear_causal_mask(
+                ids_tensor, window=128, sink_tokens=4, dtype=h.dtype
+            )
+            kv_red_loc = round(1.0 / max(1e-4, kv_active_ratio), 2)
+            x1 = h
+            x2 = h
+            for blk_fn in dual_blocks:
+                # TRUE O(1)-activation reversible backward from unsloth.ravel.reversible!
+                x1, x2 = blk_fn(x1, x2, sublinear_mask if not is_hybrid_linear else None, pos_ids, pos_emb)
+            h_out = backbone.norm(0.5 * (x1 + x2))
+
+            shift_h = h_out[:, :-1, :].contiguous().view(-1, h_out.size(-1))
+            shift_y = ids_tensor[:, 1:].contiguous().view(-1)
+            lm_w = model.lm_head.weight
+            chunk_sz = 32
+            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+            n_tok = shift_y.numel()
+            for c0 in range(0, n_tok, chunk_sz):
+                c1 = min(n_tok, c0 + chunk_sz)
+                logits_c = F.linear(shift_h[c0:c1], lm_w).float()
+                loss_sum = loss_sum + F.cross_entropy(logits_c, shift_y[c0:c1], reduction="sum")
+            return loss_sum / max(1, n_tok), kv_red_loc
+
+        @torch.no_grad()
+        def _evaluate_val() -> Optional[float]:
+            if not val_samples:
+                return None
+            was_train = model.training
+            model.eval()
+            val_losses: List[float] = []
+            for v_ids in val_samples[:16]:
+                vl, _ = _forward_dual_loss(v_ids.to(device))
+                val_losses.append(float(vl.item()))
+            if was_train:
+                model.train()
+            return round(sum(val_losses) / len(val_losses), 4) if val_losses else None
+
+        initial_val_loss = _evaluate_val()
+        last_eval_loss = initial_val_loss
+        eval_history: List[Dict[str, Any]] = []
+        if initial_val_loss is not None:
+            eval_history.append({"step": 0, "eval_loss": initial_val_loss, "val_ppl": round(math.exp(min(20.0, initial_val_loss)), 2)})
+
+        # Seeded epoch-wise shuffled sampling over train_samples only (disjoint from val_samples!)
+        rng_order = random.Random(42)
+        order = list(range(len(train_samples)))
+        rng_order.shuffle(order)
 
         stopped = False
         save_on_stop = True
@@ -503,63 +615,48 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
                 save_on_stop = sos
                 break
 
-            ids = token_samples[(step - 1) % len(token_samples)].to(device)
+            cur_lr = _cosine_lr(base_lr, step, max_steps)
+            opt.set_lr(cur_lr)
+
+            idx_in_epoch = (step - 1) % len(order)
+            if step > 1 and idx_in_epoch == 0:
+                rng_order.shuffle(order)
+            ids = train_samples[order[idx_in_epoch]].to(device)
             total_tokens += int(ids.numel())
 
-            # Forward through TRUE Invertible Affine Dual-Stream RAVEL coupling with per-layer checkpointing
-            # + Ledger Last-Occurrence Sublinear Causal Mask (sinks + window + last occurrence of recurring tokens!)
-            B, T = ids.shape
-            h = backbone.embed_tokens(ids)
-            pos_ids = torch.arange(T, device=device).unsqueeze(0)
-            pos_emb = backbone.rotary_emb(h, pos_ids)
-            sublinear_mask, kv_active_ratio = build_ledger_sublinear_causal_mask(
-                ids, window=128, sink_tokens=4, dtype=h.dtype
-            )
-            kv_red = round(1.0 / max(1e-4, kv_active_ratio), 2)
-            x1 = h
-            x2 = h
-            for blk_fn in dual_blocks:
-                # Pass sublinear Ledger mask to full self_attn layers; linear_attn layers use None (already O(1) state!)
-                x1, x2 = grad_checkpoint(blk_fn, x1, x2, sublinear_mask if not is_hybrid_linear else None, pos_ids, pos_emb, use_reentrant=False)
-            h_out = backbone.norm(0.5 * (x1 + x2))
-
-            # Chunked cross-entropy over vocabulary (avoids allocating full [B, T, 151936] FP32 logit spike!)
-            shift_h = h_out[:, :-1, :].contiguous().view(-1, h_out.size(-1))
-            shift_y = ids[:, 1:].contiguous().view(-1)
-            lm_w = model.lm_head.weight
-            chunk_sz = 32
-            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
-            n_tok = shift_y.numel()
-            for c0 in range(0, n_tok, chunk_sz):
-                c1 = min(n_tok, c0 + chunk_sz)
-                logits_c = F.linear(shift_h[c0:c1], lm_w).float()
-                loss_sum = loss_sum + F.cross_entropy(logits_c, shift_y[c0:c1], reduction="sum")
-            loss = loss_sum / max(1, n_tok)
-
+            loss, kv_red = _forward_dual_loss(ids)
             loss_val = float(loss.detach())
             opt.backward_and_step(loss)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
 
+            step_eval_loss = None
+            if val_samples and (step % eval_interval == 0 or step == max_steps):
+                step_eval_loss = _evaluate_val()
+                if step_eval_loss is not None:
+                    last_eval_loss = step_eval_loss
+                    eval_history.append({"step": step, "eval_loss": step_eval_loss, "val_ppl": round(math.exp(min(20.0, step_eval_loss)), 2)})
+
             elapsed = time.time() - t_start
             eta = (elapsed / step) * max(0, max_steps - step)
             peaks = _memory_peaks()
             ratio = round(peaks["gpu_peak_mb"] / max(1.0, infer_vram_mb), 2) if infer_vram_mb > 0 else 1.0
+            val_str = f" | val={last_eval_loss:.4f}" if last_eval_loss is not None else ""
             _send(
                 event_queue,
                 "progress",
                 step=step,
-                epoch=round(step / max(1, len(token_samples)), 3),
+                epoch=round(step / max(1, len(train_samples)), 3),
                 loss=round(loss_val, 4),
-                learning_rate=opt.lr,
+                learning_rate=cur_lr,
                 total_steps=max_steps,
                 elapsed_seconds=round(elapsed, 2),
                 eta_seconds=round(eta, 2),
                 session_start_step=0,
                 grad_norm=None,
                 num_tokens=total_tokens,
-                eval_loss=None,
-                status_message=f"RAVEL 双流可逆+亚线性KV {step}/{max_steps} | loss={loss_val:.4f} | VRAM {peaks['gpu_peak_mb']:.0f} MB ({ratio:.2f}× 推理) | 亚线性KV {kv_red:.2f}×",
+                eval_loss=step_eval_loss,
+                status_message=f"RAVEL 可逆反向+亚线性KV {step}/{max_steps} | train={loss_val:.4f}{val_str} | VRAM {peaks['gpu_peak_mb']:.0f} MB ({ratio:.2f}× 推理)",
                 memory_peaks=peaks,
             )
 
@@ -600,8 +697,15 @@ def run_ravel_studio_training(*, event_queue: Any, stop_queue: Any, config: Dict
                 {
                     "architecture": "LLM_ARCH_RAVEL",
                     "rev_gamma": rev_gamma,
+                    "rev_alpha": 1.0,
+                    "reversible_backward": "analytical_o1_invertible",
                     "dataset": ds_desc,
+                    "train_samples": len(train_samples),
+                    "val_samples": len(val_samples),
                     "steps": step if not stopped else max(0, step - 1),
+                    "initial_val_loss": initial_val_loss,
+                    "final_val_loss": last_eval_loss,
+                    "eval_history": eval_history,
                     "infer_vram_mb": infer_vram_mb,
                     "train_peak_vram_mb": _memory_peaks()["gpu_peak_mb"],
                     "gguf_path": str(gguf_out) if gguf_out else None,
@@ -659,42 +763,76 @@ def _run_scratch_blackboard_mode(
 
     raw_bytes = ("\n\n".join(texts)).encode("utf-8", errors="ignore")
     ids = [1] + [b + 3 for b in raw_bytes] + [2]
-    if len(ids) < seq_len + 2:
-        ids = ids * ((seq_len + 2) // len(ids) + 1)
+    if len(ids) < seq_len * 3:
+        raise ValueError(f"Corpus too small ({len(ids)} bytes) for disjoint train/val split at seq_len={seq_len}.")
 
-    opt = TrainInferParityOptimizer(model, ParityTrainConfig(lr=max(lr, 5e-4), mode="lomo_cpu_adamw"))
+    # Strict disjoint 90/10 contiguous byte split (val tail never seen during training!)
+    split_at = max(seq_len + 2, int(len(ids) * 0.9))
+    train_ids = ids[:split_at]
+    val_ids = ids[split_at:]
+
+    base_lr = max(lr, 5e-4)
+    opt = TrainInferParityOptimizer(model, ParityTrainConfig(lr=base_lr, mode="lomo_cpu_adamw"))
     model.train()
     total_tokens = 0
     stride = max(1, seq_len // 2)
-    max_start = len(ids) - seq_len - 1
+    train_starts = list(range(0, max(1, len(train_ids) - seq_len), stride))
+    val_starts = list(range(0, max(1, len(val_ids) - seq_len), seq_len))[:12]
+    rng_s = random.Random(42)
+    rng_s.shuffle(train_starts)
+    eval_interval = max(10, max_steps // 5)
+
+    @torch.no_grad()
+    def _eval_scratch_val() -> Optional[float]:
+        if not val_starts:
+            return None
+        model.eval()
+        vls = []
+        for vs in val_starts:
+            vx = torch.tensor([val_ids[vs : vs + seq_len]], dtype=torch.long, device=device)
+            vls.append(float(model(vx, labels=vx, chunk_size=64)["loss"].item()))
+        model.train()
+        return round(sum(vls) / len(vls), 4)
+
+    last_val = _eval_scratch_val()
 
     for step in range(1, max_steps + 1):
         should_stop, _ = _poll_stop(stop_queue)
         if should_stop:
             break
-        s0 = ((step - 1) * stride) % max(1, max_start)
-        x = torch.tensor([ids[s0 : s0 + seq_len]], dtype=torch.long, device=device)
+        cur_lr = _cosine_lr(base_lr, step, max_steps)
+        opt.set_lr(cur_lr)
+        s_idx = (step - 1) % len(train_starts)
+        if step > 1 and s_idx == 0:
+            rng_s.shuffle(train_starts)
+        s0 = train_starts[s_idx]
+        x = torch.tensor([train_ids[s0 : s0 + seq_len]], dtype=torch.long, device=device)
         total_tokens += seq_len
         loss = model(x, labels=x, chunk_size=64)["loss"]
         lv = float(loss.detach())
         opt.backward_and_step(loss)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        step_eval = _eval_scratch_val() if (step % eval_interval == 0 or step == max_steps) else None
+        if step_eval is not None:
+            last_val = step_eval
         elapsed = time.time() - t_start
         peaks = _memory_peaks()
+        v_str = f" | val={last_val:.4f}" if last_val is not None else ""
         _send(
             event_queue,
             "progress",
             step=step,
-            epoch=round(step / max(1, max_steps), 3),
+            epoch=round(step / max(1, len(train_starts)), 3),
             loss=round(lv, 4),
-            learning_rate=opt.lr,
+            eval_loss=step_eval,
+            learning_rate=cur_lr,
             total_steps=max_steps,
             elapsed_seconds=round(elapsed, 2),
             eta_seconds=round((elapsed / step) * max(0, max_steps - step), 2),
             session_start_step=0,
             num_tokens=total_tokens,
-            status_message=f"RAVEL-Blackboard 原生架构训练 {step}/{max_steps} | loss={lv:.4f} | VRAM {peaks['gpu_peak_mb']:.1f} MB",
+            status_message=f"RAVEL-Blackboard 原生可逆训练 {step}/{max_steps} | train={lv:.4f}{v_str} | VRAM {peaks['gpu_peak_mb']:.1f} MB",
             memory_peaks=peaks,
         )
 

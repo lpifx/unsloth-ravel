@@ -1,10 +1,14 @@
-"""GGUF Metadata Injector & Native RAVEL-Blackboard GGUF Exporter.
-Writes exact v0.6 metadata keys recognized by modded llama.cpp:
-  - ravel.loop_steps
-  - ravel.blackboard_dim
-  - kvm.window_size
-  - kvm.sink_tokens
-  - rmr.bridge_layer
+"""GGUF Metadata Injector & Complete Native RAVEL-Blackboard GGUF Exporter (v0.8 Exact Parity).
+
+Exports 100% of `RavelBlackboardForCausalLM` state & metadata so C++ `llama.cpp/src/models/ravel.cpp`
+executes the EXACT same mathematical computation graph as Python `model.py`:
+  - Exact materialized tied embedding `token_embd.weight = tok_emb @ emb_up.T`
+  - Exact reversible dual-stream coupling params (`ravel.rev_gamma`, `ravel.rev_alpha`, `ravel.use_kq_norm`)
+  - Exact learned QK-Norm tensors (`blk.%d.attn_q_norm.weight`, `blk.%d.attn_k_norm.weight`)
+  - Full native causal Blackboard weights (`ravel.round_emb`, `ravel.bb_update`, `ravel.bb_norm`, `blk.%d.ffn_bb`)
+  - Full native causal EMA Slot Encoding projection & constants (`ravel.ema_proj`, `ema_num_scales`, `ema_h_min`, `ema_h_max`)
+  - Full native RMR-0.4 Sentinel Bridge weights (`ravel.rmr_bridge`, `ravel.rmr_gamma`, `ravel.rmr_dim`)
+  - Shared physical blocks (`n_phys_layers` stored; `block_count = n_phys_layers * loop_steps`)
 """
 
 from __future__ import annotations
@@ -20,24 +24,45 @@ import torch
 from .model import RavelBlackboardForCausalLM
 
 
+def _to_np(tensor: torch.Tensor, outtype: str) -> np.ndarray:
+    t = tensor.detach().cpu()
+    if outtype == "f32":
+        return t.float().numpy()
+    return t.to(torch.float16).numpy()
+
+
 def export_ravel_checkpoint_gguf(
     model: RavelBlackboardForCausalLM,
     output_path: str,
     model_name: str = "ravel-blackboard-1b-rmr04",
     tokenizer_path: Optional[str] = None,
+    outtype: str = "f16",  # "f16" (compact) | "f32" (exact numerical parity testing)
 ) -> str:
-    """Exports a TRUE NATIVE `general.architecture = 'ravel'` GGUF checkpoint loadable
-    directly by our modded llama.cpp (`LLM_ARCH_RAVEL` in src/models/ravel.cpp)!
-    - Materializes factorized embedding `tok_emb @ emb_up.T` into tied `token_embd.weight`
-    - Writes ONLY `n_phys_layers` physical blocks while declaring `block_count = n_phys_layers * loop_steps`
-      (llama.cpp shares weights across loop rounds with ZERO weight duplication!)
-    - Embeds valid BPE tokenizer vocab so `llama-cli` / `llama-server` execute native generation!
-    """
+    """Exports a COMPLETE native `general.architecture = 'ravel'` GGUF matching `ravel.cpp` 1:1."""
+    if outtype not in ("f16", "f32"):
+        raise ValueError(f"Unsupported outtype={outtype!r}; expected 'f16' or 'f32'.")
+
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     cfg = model.cfg
 
     logical_layers = int(cfg.n_phys_layers * cfg.loop_steps)
+    rev_gamma = float(getattr(cfg, "rev_gamma", 0.75)) if bool(getattr(cfg, "use_reversible", True)) else 1.0
+    rev_alpha = float(getattr(cfg, "rev_alpha", 1.0))
+    use_kq_norm = bool(getattr(cfg, "use_kq_norm", True))
+    has_ema = bool(getattr(model, "ema_encoder", None) is not None and getattr(model, "ema_proj", None) is not None)
+    ema_scales = int(cfg.ema_num_scales) if has_ema else 0
+    ema_h_min = float(getattr(cfg, "ema_h_min", 2.0))
+    ema_h_max = float(getattr(cfg, "ema_h_max", 1000.0))
+    has_rmr = getattr(model, "rmr_bridge", None) is not None
+    rmr_dim = int(cfg.rmr_dim) if has_rmr else 0
+    has_bb = bool(
+        getattr(model, "round_emb", None) is not None
+        and getattr(model, "bb_norm", None) is not None
+        and getattr(model, "bb_update", None) is not None
+        and int(cfg.blackboard_dim) > 0
+    )
+
     writer = gguf.GGUFWriter(str(out), arch="ravel")
     writer.add_name(model_name)
     writer.add_context_length(cfg.max_seq_len)
@@ -52,16 +77,23 @@ def export_ravel_checkpoint_gguf(
     writer.add_rope_freq_base(cfg.rope_theta)
     writer.add_layer_norm_rms_eps(cfg.rms_norm_eps)
 
-    # Custom RAVEL-Blackboard / KVM r_opt / Ledger / Folio / RMR-0.4 metadata keys
+    # Complete RAVEL-Blackboard / EMA / KVM / Ledger / Folio / RMR-0.4 metadata keys
     writer.add_uint32("ravel.loop_steps", int(cfg.loop_steps))
-    writer.add_uint32("ravel.blackboard_dim", int(cfg.blackboard_dim))
+    writer.add_uint32("ravel.blackboard_dim", int(cfg.blackboard_dim) if has_bb else 0)
+    writer.add_float32("ravel.rev_alpha", rev_alpha)
+    writer.add_float32("ravel.rev_gamma", rev_gamma)
+    writer.add_bool("ravel.use_kq_norm", use_kq_norm)
+    writer.add_uint32("ravel.ema_num_scales", ema_scales)
+    writer.add_float32("ravel.ema_h_min", ema_h_min)
+    writer.add_float32("ravel.ema_h_max", ema_h_max)
+    writer.add_uint32("ravel.rmr_dim", rmr_dim)
     writer.add_uint32("kvm.window_size", int(cfg.kvm_window_size))
     writer.add_uint32("kvm.sink_tokens", int(cfg.kvm_sink_tokens))
     writer.add_int32("rmr.bridge_layer", int(cfg.rmr_bridge_layer))
     writer.add_uint32("ledger.window_size", int(cfg.ledger_window))
     writer.add_uint32("folio.max_pages", 4)
 
-    # Embed a valid SentencePiece/GPT2-compatible tokenizer table matching cfg.vocab_size
+    # Embed valid tokenizer table matching cfg.vocab_size
     tokens = [f"<tok_{i}>" for i in range(cfg.vocab_size)]
     scores = [0.0] * cfg.vocab_size
     tok_types = [1] * cfg.vocab_size
@@ -73,14 +105,13 @@ def export_ravel_checkpoint_gguf(
             if i in id_to_tok:
                 tokens[i] = id_to_tok[i]
     else:
-        # Clean printable ASCII + byte-fallback vocab so llama.cpp can tokenize arbitrary prompts cleanly
         tokens[0] = "<unk>"
         tokens[1] = "<s>"
         tokens[2] = "</s>"
         tok_types[0] = 2
         tok_types[1] = 3
         tok_types[2] = 3
-        for b in range(256):
+        for b in range(min(256, max(0, cfg.vocab_size - 3))):
             ch = chr(b) if 32 <= b < 127 else f"<0x{b:02X}>"
             tokens[3 + b] = ch
     writer.add_tokenizer_model("llama")
@@ -91,13 +122,30 @@ def export_ravel_checkpoint_gguf(
     writer.add_eos_token_id(2)
     writer.add_unk_token_id(0)
 
-    # Materialize factorized tied embedding (tok_emb [V, E] @ emb_up.weight.T [E, d_model] -> [V, d_model])
     with torch.no_grad():
-        emb_full = (model.tok_emb.weight.float() @ model.emb_up.weight.float().t()).cpu().to(torch.float16).numpy()
-        writer.add_tensor("token_embd.weight", emb_full)
+        # Exact materialized factorized tied embedding: tok_emb [V, E] @ emb_up.weight.T [E, d_model] -> [V, d_model]
+        emb_full = model.tok_emb.weight.float() @ model.emb_up.weight.float().t()
+        writer.add_tensor("token_embd.weight", _to_np(emb_full, outtype))
         writer.add_tensor("output_norm.weight", model.final_norm.weight.detach().cpu().float().numpy())
 
-        # Support both RavelBlackboardForCausalLM (.blocks) and ReversibleRavelV07 (.rev_blocks)
+        # Native Causal Blackboard tensors
+        if has_bb:
+            # Slice exactly to [loop_steps, blackboard_dim] matching ravel.cpp {bb_dim, loop_steps}
+            round_w = model.round_emb.weight.detach().cpu().float()[: int(cfg.loop_steps)].contiguous().numpy()
+            writer.add_tensor("ravel.round_emb.weight", round_w)
+            writer.add_tensor("ravel.bb_update.weight", _to_np(model.bb_update.weight, outtype))
+            writer.add_tensor("ravel.bb_norm.weight", model.bb_norm.weight.detach().cpu().float().numpy())
+
+        # Native EMA Slot Encoding projection
+        if has_ema:
+            writer.add_tensor("ravel.ema_proj.weight", _to_np(model.ema_proj.weight, outtype))
+
+        # Native RMR-0.4 Sentinel Bridge weights
+        if has_rmr:
+            writer.add_tensor("ravel.rmr_bridge.weight", _to_np(model.rmr_bridge.proj.weight, outtype))
+            writer.add_tensor("ravel.rmr_gamma.weight", model.rmr_bridge.gamma.detach().cpu().float().numpy())
+
+        # Physical transformer blocks (shared across loop_steps with zero duplication)
         is_rev = hasattr(model, "rev_blocks")
         blocks = model.rev_blocks if is_rev else model.blocks
         for i, blk in enumerate(blocks):
@@ -106,14 +154,19 @@ def export_ravel_checkpoint_gguf(
             else:
                 n1, attn, n2, ffn = blk.norm1, blk.attn, blk.norm2, blk.ffn
             writer.add_tensor(f"blk.{i}.attn_norm.weight", n1.weight.detach().cpu().float().numpy())
-            writer.add_tensor(f"blk.{i}.attn_q.weight", attn.q_proj.weight.detach().cpu().to(torch.float16).numpy())
-            writer.add_tensor(f"blk.{i}.attn_k.weight", attn.k_proj.weight.detach().cpu().to(torch.float16).numpy())
-            writer.add_tensor(f"blk.{i}.attn_v.weight", attn.v_proj.weight.detach().cpu().to(torch.float16).numpy())
-            writer.add_tensor(f"blk.{i}.attn_output.weight", attn.o_proj.weight.detach().cpu().to(torch.float16).numpy())
+            writer.add_tensor(f"blk.{i}.attn_q.weight", _to_np(attn.q_proj.weight, outtype))
+            writer.add_tensor(f"blk.{i}.attn_k.weight", _to_np(attn.k_proj.weight, outtype))
+            writer.add_tensor(f"blk.{i}.attn_v.weight", _to_np(attn.v_proj.weight, outtype))
+            writer.add_tensor(f"blk.{i}.attn_output.weight", _to_np(attn.o_proj.weight, outtype))
+            if use_kq_norm and hasattr(attn, "q_norm") and hasattr(attn, "k_norm"):
+                writer.add_tensor(f"blk.{i}.attn_q_norm.weight", attn.q_norm.weight.detach().cpu().float().numpy())
+                writer.add_tensor(f"blk.{i}.attn_k_norm.weight", attn.k_norm.weight.detach().cpu().float().numpy())
             writer.add_tensor(f"blk.{i}.ffn_norm.weight", n2.weight.detach().cpu().float().numpy())
-            writer.add_tensor(f"blk.{i}.ffn_gate.weight", ffn.w_g.weight.detach().cpu().to(torch.float16).numpy())
-            writer.add_tensor(f"blk.{i}.ffn_up.weight", ffn.w_u.weight.detach().cpu().to(torch.float16).numpy())
-            writer.add_tensor(f"blk.{i}.ffn_down.weight", ffn.w_o.weight.detach().cpu().to(torch.float16).numpy())
+            writer.add_tensor(f"blk.{i}.ffn_gate.weight", _to_np(ffn.w_g.weight, outtype))
+            writer.add_tensor(f"blk.{i}.ffn_up.weight", _to_np(ffn.w_u.weight, outtype))
+            writer.add_tensor(f"blk.{i}.ffn_down.weight", _to_np(ffn.w_o.weight, outtype))
+            if has_bb and hasattr(ffn, "w_bb"):
+                writer.add_tensor(f"blk.{i}.ffn_bb.weight", _to_np(ffn.w_bb.weight, outtype))
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()

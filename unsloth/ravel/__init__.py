@@ -20,7 +20,7 @@ from .ledger_folio_kv import (
     build_ledger_index,
 )
 from .ema_slot_encoder import EmaSlotEncoder
-from .reversible import ReversibleRavelBlock, InBackwardParityState
+from .reversible import ReversibleRavelBlock, InBackwardParityState, reversible_hf_dual_layer_apply
 from .feature_steering import CollapseFreeFeatureSteerer, SteeringConfig
 from .triton_kernels import (
     triton_reversible_fwd,
@@ -38,6 +38,12 @@ from .rmr_inference_bridge import (
     get_shared_rmr_store,
     load_ravel_metadata,
     read_last_pytorch_rmr_trace,
+)
+from .paths import (
+    get_workspace_root,
+    get_llama_cpp_dir,
+    get_llama_server_path,
+    get_rmr_db_path,
 )
 
 __all__ = [

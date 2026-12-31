@@ -29,19 +29,24 @@ class RavelBlackboardConfig:
     n_heads: int = 12
     n_kv_heads: int = 4              # GQA
     d_ff: int = 4096
-    blackboard_dim: int = 256        # Shared blackboard b_t conditioning
+    blackboard_dim: int = 256        # Shared causal per-token blackboard b_t conditioning
     rmr_dim: int = 128               # librmr vector dimension
     rmr_bridge_layer: int = 2        # Physical block index where RMR bridge mounts
     max_seq_len: int = 4096
+    rev_gamma: float = 0.75          # Invertible affine dual-stream gamma in [0, 1); >=1.0 => standard residual
+    rev_alpha: float = 1.0           # Residual branch scaling alpha
+    use_reversible: bool = True      # Use exact O(1)-activation reversible backward from reversible.py
+    use_kq_norm: bool = True         # Learned per-head QK RMSNorm (matches llama.cpp attn_q_norm/attn_k_norm)
     kvm_window_size: int = 256
     kvm_sink_tokens: int = 4
     kvm_max_clusters: int = 64
-    use_ledger_split_horizon: bool = True  # Mount real Ledger Triton Split-Horizon kernel
+    use_ledger_split_horizon: bool = False  # Opt-in Ledger Triton Split-Horizon (False => exact standard RoPE parity with C++)
     ledger_window: int = 128               # Local sliding window W for Ledger Last-Occurrence rule
     ledger_n_ref: float = 512.0            # Query-side LogN reference count N_ref
     use_folio_ssd_archive: bool = True     # Mount Folio SSD-backed sparse KV page archive
     use_ema_slot_encoding: bool = True     # Mount EMA Slot Encoding (transcendental beta, 0 encoder params, 0 BPTT)
     ema_num_scales: int = 16               # Multi-timescale EMA channels N
+    ema_h_min: float = 2.0                 # Min half-life h_min
     ema_h_max: float = 1000.0              # Max half-life h_max
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
@@ -219,8 +224,13 @@ class GatedBlackboardAttention(nn.Module):
         ledger_index=None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
-        q = self.q_norm(self.q_proj(x).view(B, T, self.n_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)).transpose(1, 2)
+        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim)
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
+        if getattr(self.cfg, "use_kq_norm", True):
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         # Split-Horizon: NoPE content half [0:D/2] stays distance-invariant; RoPE half [D/2:D] gets rotary position
@@ -266,32 +276,58 @@ class GatedBlackboardAttention(nn.Module):
 
 
 class GatedMultiplicativeFFN(nn.Module):
-    """SwiGLU FFN with FiLM/Multiplicative Blackboard Conditioning (Sec 3.1)."""
+    """SwiGLU FFN with optional FiLM/Multiplicative Blackboard Conditioning (Sec 3.1)."""
 
     def __init__(self, cfg: RavelBlackboardConfig):
         super().__init__()
         self.w_u = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
         self.w_g = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
-        self.w_bb = nn.Linear(cfg.blackboard_dim, cfg.d_ff, bias=False)
+        self.w_bb = nn.Linear(cfg.blackboard_dim, cfg.d_ff, bias=False) if cfg.blackboard_dim > 0 else None
         self.w_o = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
-        nn.init.zeros_(self.w_bb.weight)
+        if self.w_bb is not None:
+            nn.init.zeros_(self.w_bb.weight)
 
-    def forward(self, x: torch.Tensor, blackboard: torch.Tensor) -> torch.Tensor:
-        # blackboard: [B, 1, blackboard_dim]
+    def forward(self, x: torch.Tensor, blackboard: Optional[torch.Tensor]) -> torch.Tensor:
         u = self.w_u(x)
-        g = F.silu(self.w_g(x) + self.w_bb(blackboard))
-        return self.w_o(u * g)
+        g_in = self.w_g(x)
+        if self.w_bb is not None and blackboard is not None:
+            g_in = g_in + self.w_bb(blackboard)
+        return self.w_o(u * F.silu(g_in))
 
 
 class RavelPhysicalBlock(nn.Module):
-    """Physical transformer block with multiplicative blackboard gating."""
+    """Physical transformer block with multiplicative blackboard gating & optional reversible dual-stream."""
 
     def __init__(self, cfg: RavelBlackboardConfig):
         super().__init__()
+        self.cfg = cfg
         self.norm1 = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps)
         self.attn = GatedBlackboardAttention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps)
         self.ffn = GatedMultiplicativeFFN(cfg)
+        from .reversible import ReversibleRavelBlock
+        self._rev_block = ReversibleRavelBlock(
+            self.norm1,
+            self.attn,
+            self.norm2,
+            self.ffn,
+            alpha=getattr(cfg, "rev_alpha", 1.0),
+            gamma=getattr(cfg, "rev_gamma", 0.75),
+        )
+
+    def forward_dual(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        blackboard: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ledger_index=None,
+        parity_state=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._rev_block(
+            x1, x2, blackboard, cos, sin, ledger_index=ledger_index, parity_state=parity_state
+        )
 
     def forward(
         self,
@@ -357,17 +393,26 @@ class RavelBlackboardForCausalLM(nn.Module):
         # EMA Slot Encoding (MathBrain): zero-param, zero-BPTT multi-timescale transcendental EMA
         if cfg.use_ema_slot_encoding:
             from .ema_slot_encoder import EmaSlotEncoder
-            self.ema_encoder = EmaSlotEncoder(num_scales=cfg.ema_num_scales, h_max=cfg.ema_h_max)
+            self.ema_encoder = EmaSlotEncoder(
+                num_scales=cfg.ema_num_scales,
+                h_min=getattr(cfg, "ema_h_min", 2.0),
+                h_max=cfg.ema_h_max,
+            )
             self.ema_proj = nn.Linear(cfg.ema_num_scales, cfg.d_model, bias=False)
             nn.init.zeros_(self.ema_proj.weight)
         else:
             self.ema_encoder = None
             self.ema_proj = None
 
-        # Shared Blackboard state update across loop rounds R
-        self.round_emb = nn.Embedding(max(16, cfg.loop_steps), cfg.blackboard_dim)
-        self.bb_update = nn.Linear(cfg.d_model, cfg.blackboard_dim, bias=False)
-        self.bb_norm = RMSNorm(cfg.blackboard_dim, eps=cfg.rms_norm_eps)
+        # Shared Blackboard state update across loop rounds R (None when blackboard_dim == 0)
+        if cfg.blackboard_dim > 0:
+            self.round_emb = nn.Embedding(max(16, cfg.loop_steps), cfg.blackboard_dim)
+            self.bb_update = nn.Linear(cfg.d_model, cfg.blackboard_dim, bias=False)
+            self.bb_norm = RMSNorm(cfg.blackboard_dim, eps=cfg.rms_norm_eps)
+        else:
+            self.round_emb = None
+            self.bb_update = None
+            self.bb_norm = None
 
         self.blocks = nn.ModuleList([RavelPhysicalBlock(cfg) for _ in range(cfg.n_phys_layers)])
         self.rmr_bridge = RmrSentinelBridge(cfg.rmr_dim, cfg.d_model)
@@ -386,7 +431,8 @@ class RavelBlackboardForCausalLM(nn.Module):
                 nn.init.normal_(m.weight, mean=0.0, std=std)
         # Re-zero blackboard residual gates so round 0 starts clean
         for blk in self.blocks:
-            nn.init.zeros_(blk.ffn.w_bb.weight)
+            if blk.ffn.w_bb is not None:
+                nn.init.zeros_(blk.ffn.w_bb.weight)
 
     def parameter_counts(self) -> Dict[str, int]:
         phys_total = sum(p.numel() for p in self.parameters())
@@ -404,7 +450,14 @@ class RavelBlackboardForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         rmr_v_in: Optional[torch.Tensor] = None,
+        parity_state=None,
     ) -> torch.Tensor:
+        """Exact computation graph unified 1:1 with C++ `llama.cpp/src/models/ravel.cpp`:
+        - Factorized tied token embedding + optional causal EMA Slot Encoding
+        - Strictly causal per-token Blackboard state across loop rounds r = 0..R-1 (zero future leakage!)
+        - True O(1)-activation reversible dual-stream coupling (rev_gamma, rev_alpha) via reversible.py
+        - Unified stream merge: 0.5 * (x1 + x2) for rev_gamma < 1.0, x2 for rev_gamma >= 1.0
+        """
         B, T = input_ids.shape
         device = input_ids.device
         h = self.emb_up(self.tok_emb(input_ids))
@@ -419,32 +472,59 @@ class RavelBlackboardForCausalLM(nn.Module):
             dtype=h.dtype,
         )
 
-        # Build shared Ledger Last-Occurrence visibility index ONCE for all layers & loop rounds
         ledger_index = None
         if self.cfg.use_ledger_split_horizon and input_ids.is_cuda and h.dtype == torch.bfloat16:
             from .ledger_folio_kv import build_ledger_index
             ledger_index = build_ledger_index(input_ids, window=self.cfg.ledger_window)
 
-        # Initialize shared blackboard b_t
-        bb = torch.zeros(B, 1, self.cfg.blackboard_dim, device=device, dtype=h.dtype)
+        rev_gamma = float(getattr(self.cfg, "rev_gamma", 0.75))
+        use_rev = bool(getattr(self.cfg, "use_reversible", True)) and (rev_gamma < 1.0)
+        x1 = h
+        x2 = h
+        bb = None
+
+        has_bb = (
+            self.cfg.blackboard_dim > 0
+            and self.round_emb is not None
+            and self.bb_norm is not None
+            and self.bb_update is not None
+        )
 
         for r in range(self.cfg.loop_steps):
-            r_id = torch.full((B, 1), r, device=device, dtype=torch.long)
-            bb = self.bb_norm(bb + self.round_emb(r_id).to(h.dtype))
-            for idx, blk in enumerate(self.blocks):
-                if self.cfg.use_checkpointing and self.training and h.requires_grad:
-                    h = checkpoint(
-                        lambda _h, _bb, _c, _s, _blk=blk: _blk(_h, _bb, _c, _s, ledger_index=ledger_index),
-                        h, bb, cos, sin, use_reentrant=False,
-                    )
+            if has_bb:
+                r_emb = self.round_emb.weight[r].to(dtype=h.dtype).view(1, 1, -1)
+                if r == 0:
+                    # Round 0: bb = bb_norm(0 + round_emb[0]) -> [1, 1, bb_dim]
+                    bb = self.bb_norm(r_emb)
                 else:
-                    h = blk(h, bb, cos, sin, ledger_index=ledger_index)
-                if idx == self.cfg.rmr_bridge_layer and rmr_v_in is not None:
-                    h = self.rmr_bridge(h, rmr_v_in)
-            # Relay summary into blackboard b_t for next loop round
-            bb = self.bb_norm(bb + self.bb_update(h.mean(dim=1, keepdim=True)))
+                    # Strictly causal per-token relay from previous round (matches ravel.cpp bit-for-bit!)
+                    h_round = 0.5 * (x1 + x2) if use_rev else x2
+                    bb = self.bb_norm(self.bb_update(h_round) + bb)
+                    bb = self.bb_norm(bb + r_emb)
+            else:
+                bb = None
 
-        return self.final_norm(h)
+            for idx, blk in enumerate(self.blocks):
+                if use_rev:
+                    x1, x2 = blk.forward_dual(
+                        x1, x2, bb, cos, sin, ledger_index=ledger_index, parity_state=parity_state
+                    )
+                    if idx == self.cfg.rmr_bridge_layer and rmr_v_in is not None:
+                        x2 = self.rmr_bridge(x2, rmr_v_in)
+                else:
+                    if self.cfg.use_checkpointing and self.training and x2.requires_grad:
+                        x2 = checkpoint(
+                            lambda _h, _bb, _c, _s, _blk=blk: _blk(_h, _bb, _c, _s, ledger_index=ledger_index),
+                            x2, bb, cos, sin, use_reentrant=False,
+                        )
+                    else:
+                        x2 = blk(x2, bb, cos, sin, ledger_index=ledger_index)
+                    if idx == self.cfg.rmr_bridge_layer and rmr_v_in is not None:
+                        x2 = self.rmr_bridge(x2, rmr_v_in)
+                    x1 = x2
+
+        merged = 0.5 * (x1 + x2) if use_rev else x2
+        return self.final_norm(merged)
 
     def forward(
         self,
@@ -452,8 +532,9 @@ class RavelBlackboardForCausalLM(nn.Module):
         labels: Optional[torch.Tensor] = None,
         rmr_v_in: Optional[torch.Tensor] = None,
         chunk_size: int = 64,
+        parity_state=None,
     ) -> Dict[str, torch.Tensor]:
-        h = self.forward_hidden(input_ids, rmr_v_in=rmr_v_in)
+        h = self.forward_hidden(input_ids, rmr_v_in=rmr_v_in, parity_state=parity_state)
         out: Dict[str, torch.Tensor] = {"hidden_states": h}
         if labels is not None:
             out["loss"] = chunked_cross_entropy(

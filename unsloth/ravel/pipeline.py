@@ -23,9 +23,10 @@ from .ledger_folio_kv import HAS_LEDGER_TRITON, LedgerLastOccurrenceCache, Folio
 from .parity_trainer import ParityTrainConfig, TrainInferParityOptimizer, measure_vram_mb
 from .symbolic_verifier import SymbolicL0Verifier
 from .gguf_export import export_ravel_checkpoint_gguf
+from .paths import get_librmr_py_dir, get_rmr_db_path, get_runs_dir
 
-# Optional librmr python binding
-_LIBRMR_PY = Path("/media/data/RMR-newAI/librmr/python")
+# Optional librmr python binding (portable path discovery)
+_LIBRMR_PY = get_librmr_py_dir()
 if _LIBRMR_PY.exists() and str(_LIBRMR_PY) not in sys.path:
     sys.path.insert(0, str(_LIBRMR_PY))
 
@@ -33,8 +34,8 @@ if _LIBRMR_PY.exists() and str(_LIBRMR_PY) not in sys.path:
 @dataclass
 class FourStageRunConfig:
     preset: str = "1b_effective"  # "35m" | "1b_effective" | "1b_physical"
-    output_dir: str = "/media/data/RMR-newAI/runs/ravel_1b_parity"
-    rmr_db_path: str = "/media/data/RMR-newAI/rmr_store/ravel_pipeline_rmr"
+    output_dir: str = ""
+    rmr_db_path: str = ""
     seq_len: int = 256
     pretrain_steps: int = 8
     midtrain_steps: int = 6
@@ -46,9 +47,15 @@ class FourStageRunConfig:
     lr_grpo: float = 5e-5
     optimizer_mode: str = "fused_lomo_sgd"  # "fused_lomo_sgd" | "lomo_cpu_adamw"
     export_gguf: bool = True
-    corpus_text: str = ""          # Optional raw UTF-8 text pasted directly in Unsloth Studio
-    corpus_path: str = ""          # Optional file or directory path of real text/code corpus
+    corpus_text: str = ""          # Raw UTF-8 text pasted directly in Unsloth Studio
+    corpus_path: str = ""          # File or directory path of real text/code corpus
     resume_checkpoint: str = ""    # Optional .pt checkpoint to continue training from
+
+    def __post_init__(self) -> None:
+        if not self.output_dir:
+            self.output_dir = str(get_runs_dir() / "ravel_1b_parity")
+        if not self.rmr_db_path:
+            self.rmr_db_path = get_rmr_db_path()
 
 
 class _ByteCorpusTokenizer:
@@ -65,10 +72,11 @@ class _ByteCorpusTokenizer:
         return raw.decode("utf-8", errors="replace")
 
 
-def _load_real_corpus_ids(run_cfg: FourStageRunConfig) -> Tuple[Optional[List[int]], str]:
+def _load_real_corpus_ids(run_cfg: FourStageRunConfig) -> Tuple[List[int], List[int], str]:
+    """Loads REAL UTF-8 corpus (never synthetic toy motifs!) and splits strictly into 90% train / 10% val."""
     tok = _ByteCorpusTokenizer()
     chunks: List[str] = []
-    source_desc = "synthetic_motifs"
+    source_desc = ""
     if run_cfg.corpus_text and run_cfg.corpus_text.strip():
         chunks.append(run_cfg.corpus_text.strip())
         source_desc = f"pasted_text({len(run_cfg.corpus_text)} chars)"
@@ -87,10 +95,21 @@ def _load_real_corpus_ids(run_cfg: FourStageRunConfig) -> Tuple[Optional[List[in
                     pass
             source_desc = f"dir:{p.name}({len(files)} files)"
     if not chunks:
-        return None, source_desc
+        # Fallback to real local Python source files of unsloth.ravel (NEVER synthetic repeated patterns!)
+        src_dir = Path(__file__).resolve().parent
+        files = sorted(src_dir.glob("*.py"))
+        for f in files:
+            chunks.append(f.read_text(encoding="utf-8", errors="ignore"))
+        source_desc = f"real_source_code:{src_dir.name}({len(files)} .py files)"
+    if not chunks:
+        raise ValueError("Real corpus_text or corpus_path is required (synthetic toy motifs disabled).")
+
     full_text = "\n\n".join(chunks)
     ids = [1] + tok.encode(full_text) + [2]
-    return ids, source_desc
+    split = max(run_cfg.seq_len + 2, int(len(ids) * 0.9))
+    train_ids = ids[:split]
+    val_ids = ids[split:]
+    return train_ids, val_ids, source_desc
 
 
 def _build_corpus_tokens(
@@ -100,26 +119,16 @@ def _build_corpus_tokens(
     step: int,
     real_ids: Optional[List[int]] = None,
 ) -> torch.Tensor:
-    """Samples real UTF-8 byte tokens when user provides `corpus_text`/`corpus_path`,
-    otherwise falls back to deterministic structured motifs."""
-    if real_ids and len(real_ids) >= 8:
-        n = len(real_ids)
-        if n < seq_len + 1:
-            buf = (real_ids * ((seq_len + 1 + n - 1) // n))[: seq_len + 1]
-        else:
-            start = (step * max(1, seq_len // 2) + (hash(stage) % max(1, n - seq_len))) % (n - seq_len)
-            buf = real_ids[start : start + seq_len]
-        return torch.tensor([buf[:seq_len]], dtype=torch.long)
-
-    g = torch.Generator().manual_seed(1000 + hash(stage) % 997 + step * 31)
-    # Create learnable repeating algorithmic & syntactic motifs so loss demonstrably drops
-    base_pattern = torch.randint(16, min(2048, vocab_size - 1), (1, 32), generator=g)
-    reps = (seq_len + 31) // 32
-    seq = base_pattern.repeat(1, reps)[:, :seq_len]
-    # Add small controlled variation
-    noise_mask = torch.rand((1, seq_len), generator=g) < 0.12
-    noise_toks = torch.randint(16, min(4096, vocab_size - 1), (1, seq_len), generator=g)
-    return torch.where(noise_mask, noise_toks, seq)
+    """Samples real UTF-8 byte windows from the provided training split (zero synthetic motifs)."""
+    if not real_ids or len(real_ids) < 8:
+        raise ValueError("Real tokenized corpus is required for training.")
+    n = len(real_ids)
+    if n < seq_len + 1:
+        raise ValueError(f"Corpus split ({n} tokens) is shorter than seq_len={seq_len}.")
+    stride = max(1, seq_len // 2)
+    stage_off = (sum(ord(c) for c in stage) * 17) % max(1, n - seq_len)
+    start = (step * stride + stage_off) % (n - seq_len)
+    return torch.tensor([real_ids[start : start + seq_len]], dtype=torch.long)
 
 
 def run_four_stage_ravel_pipeline(
@@ -145,8 +154,8 @@ def run_four_stage_ravel_pipeline(
         torch.cuda.reset_peak_memory_stats()
 
     t0 = time.time()
-    real_ids, corpus_source = _load_real_corpus_ids(run_cfg)
-    if real_ids is not None and run_cfg.preset == "35m":
+    real_ids, val_ids, corpus_source = _load_real_corpus_ids(run_cfg)
+    if run_cfg.preset == "35m":
         # Compact byte-level vocab for fast real-text convergence from scratch on 4GB GPU!
         mcfg.vocab_size = 512
     model = RavelBlackboardForCausalLM(mcfg).to(device=device, dtype=dtype)
@@ -169,13 +178,31 @@ def run_four_stage_ravel_pipeline(
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     with torch.no_grad():
-        x_inf = _build_corpus_tokens(mcfg.vocab_size, run_cfg.seq_len, "infer", 0).to(device)
+        x_inf = _build_corpus_tokens(mcfg.vocab_size, run_cfg.seq_len, "infer", 0, real_ids=real_ids).to(device)
         t_inf0 = time.perf_counter()
         _ = model(x_inf)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         inf_ms = (time.perf_counter() - t_inf0) * 1000.0
     infer_vram = measure_vram_mb()
+
+    @torch.no_grad()
+    def _eval_heldout_val() -> Optional[float]:
+        if len(val_ids) < run_cfg.seq_len + 1:
+            return None
+        was_tr = model.training
+        model.eval()
+        v_losses: List[float] = []
+        for s0 in range(0, len(val_ids) - run_cfg.seq_len, run_cfg.seq_len):
+            vx = torch.tensor([val_ids[s0 : s0 + run_cfg.seq_len]], dtype=torch.long, device=device)
+            v_losses.append(float(model(vx, labels=vx, chunk_size=64)["loss"].item()))
+            if len(v_losses) >= 8:
+                break
+        if was_tr:
+            model.train()
+        return round(sum(v_losses) / len(v_losses), 4) if v_losses else None
+
+    val_loss_before = _eval_heldout_val()
 
     # Verify KVM r_opt shrinkage + Ledger Permanent KV Deletion + Folio SSD Sparse Archive
     kvm_vals = torch.randn(32, mcfg.d_model // mcfg.n_heads) * 0.2 + torch.ones(1, mcfg.d_model // mcfg.n_heads)
@@ -250,6 +277,8 @@ def run_four_stage_ravel_pipeline(
             "lr": lr,
             "loss_start": losses[0] if losses else None,
             "loss_end": losses[-1] if losses else None,
+            "val_loss_before": val_loss_before if stage_name == "pretrain" else None,
+            "val_loss_after": _eval_heldout_val(),
             "losses": losses,
         }
 

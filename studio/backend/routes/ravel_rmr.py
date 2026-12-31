@@ -28,18 +28,16 @@ from pydantic import BaseModel, Field
 router = APIRouter()
 ui_router = APIRouter()
 
-_MODDED_LLAMA_SERVER = Path(
-    os.environ.get(
-        "UNSLOTH_RAVEL_LLAMA_SERVER",
-        "/media/data/RMR-newAI/llama.cpp/build/bin/llama-server",
-    )
+from unsloth.ravel.paths import (
+    get_librmr_py_dir,
+    get_llama_server_path,
+    get_rmr_db_path,
+    get_runs_dir,
 )
-_RMR_DB_PATH = (
-    os.environ.get("LLAMA_RMR_DB")
-    or os.environ.get("STUDIO_RMR_DB")
-    or "/media/data/RMR-newAI/rmr_store/default_rmr"
-)
-_LIBRMR_PY = Path("/media/data/RMR-newAI/librmr/python")
+
+_MODDED_LLAMA_SERVER = get_llama_server_path()
+_RMR_DB_PATH = get_rmr_db_path()
+_LIBRMR_PY = get_librmr_py_dir()
 if _LIBRMR_PY.exists() and str(_LIBRMR_PY) not in sys.path:
     sys.path.insert(0, str(_LIBRMR_PY))
 
@@ -137,22 +135,22 @@ class CustomProbeRequest(BaseModel):
 _NATIVE_15B_EMOTION_FILE = Path(
     os.environ.get(
         "RAVEL_NATIVE_15B_EMOTION_FILE",
-        "/media/data/RMR-newAI/runs/native_ravel_1.5b/emotion_vectors.json",
+        str(get_runs_dir() / "native_ravel_1.5b" / "emotion_vectors.json"),
     )
 )
 _EMOTION_15B_FILE = Path(
     os.environ.get(
         "RAVEL_EMOTION_15B_FILE",
-        "/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/emotion_vectors.json",
+        str(get_runs_dir() / "rmr_claude_coder_1.5b" / "emotion_vectors.json"),
     )
 )
 _HF_PROBE_MODEL_DIR = Path(
     os.environ.get(
         "RAVEL_PROBE_HF_MODEL",
-        "/media/data/RMR-newAI/runs/native_ravel_1.5b/merged_fp16",
+        str(get_runs_dir() / "native_ravel_1.5b" / "merged_fp16"),
     )
 )
-_HF_PROBE_FALLBACK_DIR = Path("/media/data/RMR-newAI/runs/rmr_claude_coder_1.5b/merged_fp16")
+_HF_PROBE_FALLBACK_DIR = get_runs_dir() / "rmr_claude_coder_1.5b" / "merged_fp16"
 _custom_probes: Dict[str, Dict[str, Any]] = {}
 
 
@@ -375,7 +373,7 @@ async def ravel_train_start(req: RavelTrainRequest) -> Dict[str, Any]:
         try:
             cfg = FourStageRunConfig(
                 preset=req.preset,
-                output_dir=f"/media/data/RMR-newAI/runs/studio_{req.preset}_{job_id}",
+                output_dir=str(get_runs_dir() / f"studio_{req.preset}_{job_id}"),
                 rmr_db_path=_RMR_DB_PATH,
                 seq_len=req.seq_len,
                 pretrain_steps=req.pretrain_steps,
@@ -897,7 +895,7 @@ _DASHBOARD_HTML = r"""<!doctype html>
           </div>
         </div>
         <span class="field-label">真实训练语料文件路径（可选，填文件或文件夹路径）</span>
-        <input id="corpusPath" class="input" placeholder="例如：/media/data/RMR-newAI/paper/main.typ" />
+        <input id="corpusPath" class="input" placeholder="例如：./paper/main.typ" />
         <span class="field-label">或直接粘贴训练文本（中文/英文/代码都行，UTF-8 字节级直训）</span>
         <textarea id="corpusText" class="textarea" rows="3" placeholder="在这里粘贴你要从 0 训练的文本或代码...">def quicksort(arr):
     if len(arr) <= 1:
